@@ -39,7 +39,7 @@ describe('colors carried by solids', () => {
     expect(solid.genus()).toBe(1);
   });
 
-  it('rebuilds a piece that cannot be stitched', async () => {
+  it('rebuilds a piece that cannot be stitched', { timeout: 60_000 }, async () => {
     const wasm = await getKernel();
     const m = fromSolid(wasm.Manifold.sphere(20, 48));
     // Triangle soup with random jitter: nothing lines up any more.

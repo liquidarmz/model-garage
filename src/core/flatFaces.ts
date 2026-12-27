@@ -28,7 +28,13 @@ export interface FlatFace {
   rings: Pt[][];
   holes: { x: number; y: number; r: number }[];
   rim: RimPoint[];
+  /** Share of the edge that is a real corner; facets of a curved surface have little. */
+  crisp: number;
   tris: number[];
+  /** Direction of a rail or slot across the face (radians, in u/v), if it has one. */
+  track?: number;
+  /** Set on a combined face: the separate flat pieces a slot divided it into. */
+  split?: FlatFace[];
 }
 
 const ringArea = (r: Pt[]) => {
@@ -50,7 +56,7 @@ export class FaceFinder {
   }
 
   /** All flat faces of at least `minArea`, largest first. */
-  all(minArea: number, limit = 40): FlatFace[] {
+  all(minArea: number, limit = 80): FlatFace[] {
     const { areas } = this.info;
     const order = Uint32Array.from(areas.keys()).sort((a, b) => areas[b] - areas[a]);
     const seen = new Uint8Array(areas.length);
@@ -156,34 +162,118 @@ export class FaceFinder {
       const x = r.reduce((a, q) => a + q[0], 0) / r.length, y = r.reduce((a, q) => a + q[1], 0) / r.length;
       return [{ x, y, r: Math.sqrt(-areas[i] / Math.PI) }];
     });
-    const { rim, perimeter } = this.sampleRim(rings[outer], local[outer], u, v, n);
-    return { center, normal: n, u, v, area: areas[outer], perimeter, holes, rim, tris, rings: [local[outer], ...local.filter((_, i) => i !== outer)] };
+    const { rim, perimeter, crisp } = this.sampleRim(rings[outer], local[outer], u, v, n);
+    return { center, normal: n, u, v, area: areas[outer], perimeter, holes, rim, crisp, tris, track: longAxis(local.filter((_, i) => i !== outer && areas[i] < -10)), rings: [local[outer], ...local.filter((_, i) => i !== outer)] };
   }
 
   private sampleRim(ring: number[], pts: Pt[], u: Vec3, v: Vec3, n: Vec3) {
-    let perimeter = 0;
-    const len = pts.map((a, i) => { const b = pts[(i + 1) % pts.length]; const l = Math.hypot(b[0] - a[0], b[1] - a[1]); perimeter += l; return l; });
-    const count = 200, step = perimeter / count;
-    const rim: RimPoint[] = [];
-    let i = 0, run = 0;
-    for (let k = 0; k < count; k++) {
-      const want = (k + 0.5) * step;
-      while (i < len.length - 1 && run + len[i] < want) run += len[i++];
-      const a = pts[i], b = pts[(i + 1) % pts.length], l = len[i] || 1;
-      const f = Math.min(1, Math.max(0, (want - run) / l));
-      const ox = (b[1] - a[1]) / l, oy = -(b[0] - a[0]) / l;
-      const wall = this.adj[ring[i]];
-      let slope = NaN, slot = 0;
-      if (wall >= 0) {
-        const m = this.normal(wall);
-        const out = dot(m, u) * ox + dot(m, v) * oy;
-        if (out > 0.15) slope = -dot(m, n) / out;
-        slot = this.mesh.colors?.[wall] ?? 0;
-      }
-      rim.push({ x: a[0] + (b[0] - a[0]) * f, y: a[1] + (b[1] - a[1]) * f, ox, oy, slope, slot });
-    }
-    return { rim, perimeter };
+    const count = 200;
+    let sharp = 0;
+    const res = walk(pts, count, (_x, _y, ox, oy, edge) => {
+      const wall = this.adj[ring[edge]];
+      if (wall < 0) return { slope: NaN, slot: 0 };
+      const m = this.normal(wall);
+      if (dot(m, n) < 0.9) sharp++;
+      const out = dot(m, u) * ox + dot(m, v) * oy;
+      return { slope: out > 0.15 ? -dot(m, n) / out : NaN, slot: this.mesh.colors?.[wall] ?? 0 };
+    });
+    return { ...res, crisp: sharp / count };
   }
+}
+
+/**
+ * A dovetail slot or rail divides one cut face into several flat pieces on the
+ * same plane. Combine them, with the slot bridged, so the whole cut outline can
+ * be matched.
+ */
+export function combineFaces(wasm: ManifoldToplevel, faces: FlatFace[]): FlatFace[] {
+  const out: FlatFace[] = [];
+  const used = new Set<FlatFace>();
+  for (const floor of faces) {
+    if (floor.crisp < 0.6) continue;
+    // Faces on one plane that all touch this slot floor (or rail top) from the sides.
+    const flat = (g: FlatFace, r: Pt[]) => r.map(([x, y]): Pt => {
+      const q = [0, 1, 2].map((k) => g.center[k] - floor.center[k] + g.u[k] * x + g.v[k] * y) as Vec3;
+      return [dot(q, floor.u), dot(q, floor.v)];
+    });
+    const depth = (g: FlatFace) => dot(g.center, floor.normal) - dot(floor.center, floor.normal);
+    const sides = faces.filter((g) => g !== floor && !used.has(g) && g.crisp >= 0.6 && dot(g.normal, floor.normal) > 0.9999 && Math.abs(depth(g)) > 0.5 && Math.abs(depth(g)) < 25);
+    if (sides.length < 2) continue;
+    const slot = new wasm.CrossSection([floor.rings[0]]), reach = slot.offset(0.5, 'Miter', 2);
+    const touching = sides.filter((g) => {
+      const s = new wasm.CrossSection([flat(g, g.rings[0])]), hit = s.intersect(reach);
+      const yes = hit.area() > 0.2;
+      s.delete(); hit.delete();
+      return yes;
+    });
+    const split = touching.filter((g) => Math.abs(depth(g) - depth(touching[0])) < 0.03);
+    let whole: Pt[] | null = null;
+    if (split.length >= 2) {
+      const all = new wasm.CrossSection(split.map((g) => flat(g, g.rings[0])));
+      // Close the slot with a very round brush, but only over the slot itself.
+      const r = Math.sqrt(all.area()) * 3;
+      const grown = all.offset(r, 'Round', 2, 256), closed = grown.offset(-r, 'Round', 2, 256);
+      const over = closed.intersect(reach), joined = all.add(over);
+      const outer = (joined.toPolygons() as Pt[][]).filter((p) => ringArea(p) > 0.01);
+      if (outer.length === 1) whole = outer[0];
+      for (const x of [all, grown, closed, over, joined]) x.delete();
+    }
+    slot.delete(); reach.delete();
+    if (!whole) continue;
+    const f = { ...floor, center: lift(floor, 0, 0, depth(split[0])) };
+    split.forEach((g) => used.add(g));
+    const area = ringArea(whole);
+    let cx = 0, cy = 0;
+    whole.forEach((a, i) => { const b = whole[(i + 1) % whole.length]; const w = a[0] * b[1] - b[0] * a[1]; cx += (a[0] + b[0]) * w; cy += (a[1] + b[1]) * w; });
+    cx /= 6 * area; cy /= 6 * area;
+    const ring = whole.map((p): Pt => [p[0] - cx, p[1] - cy]);
+    const walls = split.flatMap((g) => g.rim.map((q) => {
+      const [[x, y]] = flat(g, [[q.x, q.y]]);
+      return { ...q, x: x - cx, y: y - cy, ox: dot(g.u, f.u) * q.ox + dot(g.v, f.u) * q.oy, oy: dot(g.u, f.v) * q.ox + dot(g.v, f.v) * q.oy };
+    }));
+    const { rim, perimeter } = walk(ring, 200, (x, y, ox, oy) => {
+      const w = walls.reduce((m, q) => ((q.x - x) ** 2 + (q.y - y) ** 2 < (m.x - x) ** 2 + (m.y - y) ** 2 ? q : m));
+      const close = Math.hypot(w.x - x, w.y - y) < perimeter200(ring) && w.ox * ox + w.oy * oy > 0.9;
+      return { slope: close ? w.slope : NaN, slot: w.slot };
+    });
+    out.push({ center: lift(f, cx, cy, 0), normal: f.normal, u: f.u, v: f.v, area, perimeter, rings: [ring], holes: [], rim, crisp: 1, tris: split.flatMap((g) => g.tris), split, track: longAxis([floor.rings[0]]) });
+  }
+  return out;
+}
+
+/** Direction of the longest clearly elongated ring, or undefined. */
+function longAxis(rings: Pt[][]): number | undefined {
+  let best: number | undefined, most = 0;
+  for (const r of rings) {
+    // Even samples along the edge, so vertex spacing doesn't skew the answer.
+    const { rim } = walk(r, 64, () => ({ slope: NaN, slot: 0 }));
+    const mx = rim.reduce((s, p) => s + p.x, 0) / 64, my = rim.reduce((s, p) => s + p.y, 0) / 64;
+    let xx = 0, xy = 0, yy = 0;
+    for (const p of rim) { xx += (p.x - mx) ** 2; xy += (p.x - mx) * (p.y - my); yy += (p.y - my) ** 2; }
+    const spread = Math.hypot(xx - yy, 2 * xy), long = xx + yy + spread, short = xx + yy - spread;
+    if (long > short * 1.7 && long > most) { most = long; best = Math.atan2(2 * xy, xx - yy) / 2; }
+  }
+  return best;
+}
+
+const perimeter200 = (r: Pt[]) => r.reduce((s, a, i) => { const b = r[(i + 1) % r.length]; return s + Math.hypot(b[0] - a[0], b[1] - a[1]); }, 0) / 100;
+
+/** Evenly spaced samples along a ring. */
+function walk(pts: Pt[], count: number, look: (x: number, y: number, ox: number, oy: number, edge: number) => { slope: number; slot: number }) {
+  let perimeter = 0;
+  const len = pts.map((a, i) => { const b = pts[(i + 1) % pts.length]; const l = Math.hypot(b[0] - a[0], b[1] - a[1]); perimeter += l; return l; });
+  const step = perimeter / count;
+  const rim: RimPoint[] = [];
+  let i = 0, run = 0;
+  for (let k = 0; k < count; k++) {
+    const want = (k + 0.5) * step;
+    while (i < len.length - 1 && run + len[i] < want) run += len[i++];
+    const a = pts[i], b = pts[(i + 1) % pts.length], l = len[i] || 1;
+    const f = Math.min(1, Math.max(0, (want - run) / l));
+    const x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f, ox = (b[1] - a[1]) / l, oy = -(b[0] - a[0]) / l;
+    rim.push({ x, y, ox, oy, ...look(x, y, ox, oy, i) });
+  }
+  return { rim, perimeter };
 }
 
 /** One way to put face B against face A. */
@@ -294,6 +384,7 @@ function turnGuesses(A: FlatFace, B: FlatFace): number[] {
       if (ra > 1 && Math.abs(ra - rb) < 0.05 * ra + 0.3) picks.push(Math.atan2(h.y, h.x) - Math.atan2(-o.y, o.x));
     }
   }
+  if (A.track !== undefined && B.track !== undefined) picks.push(A.track + B.track, A.track + B.track + Math.PI);
   return picks;
 }
 
@@ -329,7 +420,7 @@ function nudge(A: FlatFace, B: FlatFace, p: Pose, withGap: boolean): Pose {
     for (let i = 0; i < n; i++) { for (let j = 0; j < n; j++) M[i][j] += w * row[i] * row[j]; M[i][n] += w * rhs * row[i]; }
   }
   // Light damping keeps symmetric outlines (circles) and straight walls stable.
-  for (let i = 0; i < n; i++) M[i][i] += i === 3 ? 0.5 : i === 2 ? 0.05 : 1e-6;
+  for (let i = 0; i < n; i++) M[i][i] += i === 3 ? 0.05 : i === 2 ? 0.05 : 1e-6;
   const x = solve(M);
   // The gap is solved fresh each time, so it replaces the old value.
   return { x: p.x + x[0], y: p.y + x[1], a: p.a + x[2] / scale, g: withGap ? x[3] : 0 };
@@ -367,6 +458,7 @@ function rimFit(A: FlatFace, B: FlatFace, p: Pose) {
 
 /** Pins and sockets that line up are strong evidence; ones with no partner count against. */
 function holeScore(A: FlatFace, B: FlatFace, p: Pose): number {
+  if (A.track !== undefined && B.track !== undefined) return Math.abs(Math.sin(p.a - A.track - B.track)) < 0.05 ? 0.15 : -0.1;
   const small = (f: FlatFace) => f.holes.filter((h) => Math.PI * h.r * h.r < f.area * 0.5);
   const ha = small(A), hb = small(B);
   if (!ha.length && !hb.length) return 0;

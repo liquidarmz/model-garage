@@ -18,6 +18,8 @@ export class TriTree {
   private first: Uint32Array;
   private count: Uint32Array;
   private nodes = 1;
+  /** Reused walk stack; the tree is never deeper than this for real meshes. */
+  private walk = new Uint32Array(4096);
 
   constructor(mesh: TriMesh) {
     this.mesh = mesh;
@@ -81,34 +83,35 @@ export class TriTree {
   closest(x: number, y: number, z: number, maxDist = Infinity): Hit | null {
     let best = maxDist * maxDist;
     let hit: Hit | null = null;
-    const stack = [0];
+    const { walk, count, first, order } = this;
+    let top = 1;
+    walk[0] = 0;
     const q: Vec3 = [0, 0, 0];
-    while (stack.length) {
-      const node = stack.pop()!;
+    while (top) {
+      const node = walk[--top];
       if (this.boxDist2(node, x, y, z) > best) continue;
-      const c = this.count[node], f = this.first[node];
+      const c = count[node], f = first[node];
       if (c) {
         for (let i = f; i < f + c; i++) {
-          const t = this.order[i];
-          const d = closestOnTriangle(this.mesh, t, x, y, z, q);
-          if (d <= best) { best = d; hit = { dist: Math.sqrt(d), point: [q[0], q[1], q[2]], tri: t }; }
+          const d = closestOnTriangle(this.mesh, order[i], x, y, z, q);
+          if (d <= best) { best = d; hit = { dist: Math.sqrt(d), point: [q[0], q[1], q[2]], tri: order[i] }; }
         }
-      } else if (this.boxDist2(f, x, y, z) < this.boxDist2(f + 1, x, y, z)) stack.push(f + 1, f);
-      else stack.push(f, f + 1);
+      } else if (this.boxDist2(f, x, y, z) < this.boxDist2(f + 1, x, y, z)) { walk[top++] = f + 1; walk[top++] = f; }
+      else { walk[top++] = f; walk[top++] = f + 1; }
     }
     return hit;
   }
 
-  /** How many triangles a ray from the point along +axis crosses. */
-  private crossings(pt: Vec3, axis: number): number {
+  /** Where the line through `pt` along `axis` crosses the surface, sorted. */
+  crossings(pt: Vec3, axis: number): number[] {
     const u = (axis + 1) % 3, v = (axis + 2) % 3;
     const { positions: p, indices: idx } = this.mesh;
-    let n = 0;
+    const b = this.box;
+    const hits: number[] = [];
     const stack = [0];
     while (stack.length) {
-      const node = stack.pop()!;
-      const o = node * 6, b = this.box;
-      if (b[o + 3 + axis] < pt[axis] || b[o + u] > pt[u] || b[o + 3 + u] < pt[u] || b[o + v] > pt[v] || b[o + 3 + v] < pt[v]) continue;
+      const node = stack.pop()!, o = node * 6;
+      if (b[o + u] > pt[u] || b[o + 3 + u] < pt[u] || b[o + v] > pt[v] || b[o + 3 + v] < pt[v]) continue;
       const c = this.count[node], f = this.first[node];
       if (!c) { stack.push(f, f + 1); continue; }
       for (let i = f; i < f + c; i++) {
@@ -118,17 +121,10 @@ export class TriTree {
         const wc = e(A, B), wa = e(B, C), wb = e(C, A);
         if (!((wa >= 0 && wb >= 0 && wc >= 0) || (wa <= 0 && wb <= 0 && wc <= 0))) continue;
         const s = wa + wb + wc;
-        if (s && (wa * p[A + axis] + wb * p[B + axis] + wc * p[C + axis]) / s > pt[axis]) n++;
+        if (s) hits.push((wa * p[A + axis] + wb * p[B + axis] + wc * p[C + axis]) / s);
       }
     }
-    return n;
-  }
-
-  /** Inside test by majority vote over three axes, so a few holes don't flip the answer. */
-  inside(pt: Vec3): boolean {
-    let votes = 0;
-    for (let k = 0; k < 3; k++) votes += this.crossings(pt, k) & 1;
-    return votes >= 2;
+    return hits.sort((x, y) => x - y);
   }
 }
 
@@ -138,25 +134,27 @@ function closestOnTriangle(m: TriMesh, t: number, x: number, y: number, z: numbe
   const ax = p[a], ay = p[a + 1], az = p[a + 2];
   const abx = p[b] - ax, aby = p[b + 1] - ay, abz = p[b + 2] - az;
   const acx = p[c] - ax, acy = p[c + 1] - ay, acz = p[c + 2] - az;
-  const done = (v: number, w: number) => {
-    out[0] = ax + v * abx + w * acx; out[1] = ay + v * aby + w * acy; out[2] = az + v * abz + w * acz;
-    return (out[0] - x) ** 2 + (out[1] - y) ** 2 + (out[2] - z) ** 2;
-  };
   const apx = x - ax, apy = y - ay, apz = z - az;
   const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz;
-  if (d1 <= 0 && d2 <= 0) return done(0, 0);
+  if (d1 <= 0 && d2 <= 0) return span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, 0, 0);
   const bpx = x - p[b], bpy = y - p[b + 1], bpz = z - p[b + 2];
   const d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz;
-  if (d3 >= 0 && d4 <= d3) return done(1, 0);
+  if (d3 >= 0 && d4 <= d3) return span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, 1, 0);
   const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) return done(d1 / (d1 - d3), 0);
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) return span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, d1 / (d1 - d3), 0);
   const cpx = x - p[c], cpy = y - p[c + 1], cpz = z - p[c + 2];
   const d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz;
-  if (d6 >= 0 && d5 <= d6) return done(0, 1);
+  if (d6 >= 0 && d5 <= d6) return span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, 0, 1);
   const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) return done(0, d2 / (d2 - d6));
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) return span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, 0, d2 / (d2 - d6));
   const va = d3 * d6 - d5 * d4;
-  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / (d4 - d3 + d5 - d6); return done(1 - w, w); }
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) { const w = (d4 - d3) / (d4 - d3 + d5 - d6); return span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, 1 - w, w); }
   const den = va + vb + vc;
-  return den ? done(vb / den, vc / den) : done(0, 0);
+  return den ? span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, vb / den, vc / den) : span(ax, ay, az, abx, aby, abz, acx, acy, acz, x, y, z, out, 0, 0);
+}
+
+function span(ax: number, ay: number, az: number, bx: number, by: number, bz: number, cx: number, cy: number, cz: number, x: number, y: number, z: number, out: Vec3, v: number, w: number): number {
+  out[0] = ax + v * bx + w * cx; out[1] = ay + v * by + w * cy; out[2] = az + v * bz + w * cz;
+  const dx = out[0] - x, dy = out[1] - y, dz = out[2] - z;
+  return dx * dx + dy * dy + dz * dz;
 }

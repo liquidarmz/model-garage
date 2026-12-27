@@ -233,12 +233,60 @@ function remakeSurface(wasm: ManifoldToplevel, m: TriMesh): Manifold | null {
   const step = size / 90;
   const tree = new TriTree(m);
   const pad = step * 2;
+  const lo: Vec3 = [b.min[0] - pad, b.min[1] - pad, b.min[2] - pad];
+  const n = [0, 1, 2].map((k) => Math.ceil((b.max[k] + pad - lo[k]) / step) + 1);
+  const at = (i: number, j: number, k: number) => i + n[0] * (j + n[1] * k);
+  // Inside or outside by majority vote of straight lines along x, y and z, so a few holes don't flip the answer.
+  const votes = new Uint8Array(n[0] * n[1] * n[2]);
+  for (let axis = 0; axis < 3; axis++) {
+    const u = (axis + 1) % 3, v = (axis + 2) % 3;
+    const g = [0, 0, 0];
+    for (g[u] = 0; g[u] < n[u]; g[u]++) {
+      for (g[v] = 0; g[v] < n[v]; g[v]++) {
+        // A hair off the grid keeps lines from running exactly along edges.
+        const pt = lo.map((x, k) => x + (g[k] + 0.0137) * step) as Vec3;
+        const hits = tree.crossings(pt, axis);
+        for (let h = 0, i = 0; i < n[axis]; i++) {
+          while (h < hits.length && hits[h] < lo[axis] + i * step) h++;
+          g[axis] = i;
+          if (h & 1 && h < hits.length) votes[at(g[0], g[1], g[2])]++;
+        }
+      }
+    }
+  }
+  // Smooth out lone wrong votes near torn surfaces, then drop islands of a few cells.
+  const solidCell = new Uint8Array(votes.length);
+  const around = [1, -1, n[0], -n[0], n[0] * n[1], -n[0] * n[1]];
+  for (let i = 0; i < votes.length; i++) {
+    let sum = votes[i] >= 2 ? 1.5 : 0;
+    for (const d of around) sum += (votes[i + d] ?? 0) >= 2 ? 1 : 0;
+    solidCell[i] = sum > 3.75 ? 1 : 0;
+  }
+  const seen = new Uint8Array(votes.length);
+  for (let i = 0; i < votes.length; i++) {
+    if (!solidCell[i] || seen[i]) continue;
+    const island = [i];
+    seen[i] = 1;
+    for (let k = 0; k < island.length; k++) for (const d of around) { const o = island[k] + d; if (solidCell[o] && !seen[o]) { seen[o] = 1; island.push(o); } }
+    if (island.length < 30) for (const o of island) solidCell[o] = 0;
+  }
+  const field = new Float32Array(votes.length);
+  for (let k = 0; k < n[2]; k++) for (let j = 0; j < n[1]; j++) for (let i = 0; i < n[0]; i++) {
+    const inside = solidCell[at(i, j, k)];
+    // Exact distance only matters next to the skin.
+    let edge = false;
+    for (let z = Math.max(0, k - 1); z <= Math.min(n[2] - 1, k + 1) && !edge; z++) for (let y = Math.max(0, j - 1); y <= Math.min(n[1] - 1, j + 1) && !edge; y++) for (let x = Math.max(0, i - 1); x <= Math.min(n[0] - 1, i + 1) && !edge; x++) edge = solidCell[at(x, y, z)] !== inside;
+    const d = edge ? tree.closest(lo[0] + i * step, lo[1] + j * step, lo[2] + k * step, step * 2)?.dist ?? step * 2 : step * 2;
+    field[at(i, j, k)] = inside ? d : -d;
+  }
+  const sample = (p: readonly number[]) => {
+    const f = [0, 1, 2].map((k) => Math.min(n[k] - 1.001, Math.max(0, (p[k] - lo[k]) / step)));
+    const [i, j, k] = f.map(Math.floor), [x, y, z] = [f[0] - i, f[1] - j, f[2] - k];
+    const line = (jj: number, kk: number) => field[at(i, jj, kk)] * (1 - x) + field[at(i + 1, jj, kk)] * x;
+    return (line(j, k) * (1 - y) + line(j + 1, k) * y) * (1 - z) + (line(j, k + 1) * (1 - y) + line(j + 1, k + 1) * y) * z;
+  };
   try {
-    const s = wasm.Manifold.levelSet((p) => {
-      const pt: Vec3 = [p[0], p[1], p[2]];
-      const d = Math.min(tree.closest(pt[0], pt[1], pt[2], step * 3)?.dist ?? step * 3, step * 3);
-      return tree.inside(pt) ? d : -d;
-    }, { min: [b.min[0] - pad, b.min[1] - pad, b.min[2] - pad], max: [b.max[0] + pad, b.max[1] + pad, b.max[2] + pad] }, step);
+    const s = wasm.Manifold.levelSet(sample, { min: lo, max: [b.max[0] + pad, b.max[1] + pad, b.max[2] + pad] }, step);
     if (s.isEmpty() || s.volume() < step ** 3) { s.delete(); return null; }
     if (!m.colors) return s;
     const mesh = fromSolid(s);
