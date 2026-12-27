@@ -1,5 +1,6 @@
 import type { Manifold } from 'manifold-3d';
 import { type Plane, getKernel, splitSolid, sectionAt, planeBasis, solidBounds, dot } from './geometry';
+import { cutLocally, regionDistance } from './localCut';
 import { type ConnectorSettings, addConnectors, sectionShape } from './connectors';
 import type { Vec3 } from './mesh';
 
@@ -11,6 +12,15 @@ export interface CutSpec {
   reasons: string[];
   /** 0-1, how much the model narrows here (1 = strong natural seam). */
   neck: number;
+  /** Share of viewing angles the seam can be seen from, 0-1. */
+  seen?: number;
+  /** Seam length, mm. */
+  seam?: number;
+  /** Cut everything the plane meets, instead of only the region at the anchor. */
+  across?: boolean;
+  /** Name for the smaller piece this cut frees, and for what it was attached to. */
+  frees?: string;
+  from?: string;
   /** Per-seam connector override. */
   connector?: ConnectorSettings;
 }
@@ -36,14 +46,19 @@ export interface BuildResult {
   connectorsPlaced: number;
 }
 
+/** Smallest loose piece kept as a part, mm³. */
+const SHAVING = 1;
+
 let counter = 0;
 export function newId(prefix: string) {
   counter += 1;
   return `${prefix}${Date.now().toString(36)}${counter}`;
 }
 
-function contains(b: { min: Vec3; max: Vec3 }, p: Vec3, pad: number) {
-  return p.every((v, k) => v >= b.min[k] - pad && v <= b.max[k] + pad);
+function cutAcross(solid: Manifold, plane: Plane) {
+  const [front, back] = splitSolid(solid, plane);
+  if (front.isEmpty() || back.isEmpty()) { front.delete(); back.delete(); return null; }
+  return { front, back, section: sectionAt(solid, plane) };
 }
 
 /**
@@ -62,22 +77,22 @@ export async function buildParts(
   let pinCount = 0;
   for (const cut of cuts) {
     const n = cut.plane.normal;
-    // Prefer the part whose bounds contain the anchor; fall back to any part the plane crosses.
-    const ordered = [...parts.filter((p) => p.kind === 'part')].sort((a, b) => {
-      const ca = contains(solidBounds(a.solid), cut.anchor, 0.5) ? 0 : 1;
-      const cb = contains(solidBounds(b.solid), cut.anchor, 0.5) ? 0 : 1;
-      return ca - cb;
-    });
+    // Cut the part whose cross-section is nearest the anchor.
+    const ordered = parts.filter((p) => p.kind === 'part')
+      .map((p) => ({ p, d: regionDistance(p.solid, cut) }))
+      .filter((x) => x.d < Infinity)
+      .sort((a, b) => a.d - b.d);
     let done = false;
-    for (const target of ordered) {
-      const b = solidBounds(target.solid);
-      if (!contains(b, cut.anchor, 0.5)) continue;
-      let [front, back] = splitSolid(target.solid, cut.plane);
-      if (front.isEmpty() || back.isEmpty()) { front.delete(); back.delete(); continue; }
-      const section = sectionAt(target.solid, cut.plane);
+    for (const { p: target } of ordered) {
+      const split = cut.across ? cutAcross(target.solid, cut.plane) : await cutLocally(target.solid, cut.plane, cut.anchor);
+      if (!split) continue;
+      let { front, back } = split;
+      const { section } = split;
       const area = section.area();
-      // A plane can cut through several disconnected regions of the part; only
-      // keep the region at the anchor in this seam and leave the rest joined.
+      // Names follow the pieces: the smaller side is what the cut frees.
+      const stay = cut.from && (!target.name || target.name === 'Part 1') ? cut.from : target.name;
+      const freed = cut.frees ?? '';
+      const [backName, frontName] = back.volume() < front.volume() ? [freed, stay] : [stay, freed];
       const settings = cut.connector ?? connectors;
       if (settings && settings.type !== 'none') {
         const res = await addConnectors(back, front, cut.plane, settings, section);
@@ -93,11 +108,11 @@ export async function buildParts(
         }
       }
       const backPart: BuiltPart = {
-        id: newId('p'), name: '', kind: 'part', solid: back,
+        id: newId('p'), name: backName, kind: 'part', solid: back,
         faces: [...target.faces, { normal: [...n] as Vec3, area, cutId: cut.id }],
       };
       const frontPart: BuiltPart = {
-        id: newId('p'), name: '', kind: 'part', solid: front,
+        id: newId('p'), name: frontName, kind: 'part', solid: front,
         faces: [...target.faces, { normal: [-n[0], -n[1], -n[2]], area, cutId: cut.id }],
       };
       // Faces from earlier cuts only stay with the half that still touches them.
@@ -117,19 +132,36 @@ export async function buildParts(
   const final: BuiltPart[] = [];
   for (const p of parts) {
     if (p.kind !== 'part') { final.push(p); continue; }
-    const islands = p.solid.decompose();
+    const all = p.solid.decompose();
+    // Shavings a cut leaves behind are too small to print; don't call them parts.
+    const islands = all.filter((s) => s.volume() >= SHAVING);
+    if (all.length > 1 && islands.length === 1) {
+      final.push({ ...p, solid: islands[0] });
+      for (const s of all) if (s !== islands[0]) s.delete();
+      if (p.solid !== base) p.solid.delete();
+      continue;
+    }
+    if (islands.length < all.length) for (const s of all) if (!islands.includes(s)) s.delete();
     if (islands.length <= 1) {
       for (const s of islands) s.delete();
       // Never hand back the caller's base solid: callers free the parts they get.
       final.push(p.solid === base ? { ...p, solid: base.translate([0, 0, 0]) } : p);
     } else for (const s of islands) {
       const sb = solidBounds(s);
-      final.push({ id: newId('p'), name: '', kind: 'part', solid: s, faces: p.faces.filter((f) => touchesFace(sb, f, cuts)) });
+      final.push({ id: newId('p'), name: p.name, kind: 'part', solid: s, faces: p.faces.filter((f) => touchesFace(sb, f, cuts)) });
     }
     if (islands.length > 1 && p.solid !== base) p.solid.delete();
   }
   let i = 0;
-  for (const p of final) if (p.kind === 'part') p.name = `Part ${++i}`;
+  const used = new Map<string, number>();
+  for (const p of final) {
+    if (p.kind !== 'part') continue;
+    i++;
+    if (!p.name || p.name === 'Part 1') { p.name = `Part ${i}`; continue; }
+    const n = (used.get(p.name) ?? 0) + 1;
+    used.set(p.name, n);
+    if (n > 1) p.name = `${p.name} ${n}`;
+  }
   return { parts: final, warnings: [...new Set(warnings)], connectorsPlaced };
 }
 

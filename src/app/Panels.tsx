@@ -39,6 +39,7 @@ export function TopBar() {
         ))}
       </nav>
       <div className="top-right">
+        <HistoryButtons />
         <select value={printer.id} onChange={(e) => setPrinter(e.target.value)} aria-label="Printer">
           {PRINTERS.map((p) => (
             <option key={p.id} value={p.id}>{p.name}</option>
@@ -50,6 +51,22 @@ export function TopBar() {
         </div>
       </div>
     </header>
+  );
+}
+
+function HistoryButtons() {
+  const undo = useStore((s) => s.undo);
+  const redo = useStore((s) => s.redo);
+  const canUndo = useStore((s) => s.past.length > 0 && !s.busy && !s.rejoin);
+  const canRedo = useStore((s) => s.future.length > 0 && !s.busy && !s.rejoin);
+  const base = useStore((s) => s.base);
+  const save = useStore((s) => s.saveProject);
+  return (
+    <div className="history">
+      <button className="small" disabled={!canUndo} onClick={() => void undo()} title="Undo (Ctrl or Cmd + Z)" aria-label="Undo">↶</button>
+      <button className="small" disabled={!canRedo} onClick={() => void redo()} title="Redo (Ctrl or Cmd + Shift + Z)" aria-label="Redo">↷</button>
+      <button className="small" disabled={!base} onClick={() => void save()} title="Save cuts, connectors and paint to a file you can reopen">Save project</button>
+    </div>
   );
 }
 
@@ -72,9 +89,9 @@ export function DropPanel() {
   return (
     <div className="panel-body">
       <h2>Drop a model</h2>
-      <p className="muted">STL, OBJ, PLY or 3MF. Drag it anywhere onto the window. If a model came in pieces, pick or drop all its files at once to rejoin them.</p>
+      <p className="muted">STL, OBJ, PLY, 3MF or a saved project. Drag it anywhere onto the window. If a model came in pieces, pick or drop all its files at once to rejoin them.</p>
       <button className="primary wide" onClick={() => input.current?.click()}>Choose a file</button>
-      <input ref={input} type="file" accept=".stl,.obj,.ply,.3mf" multiple hidden onChange={(e) => { void loadFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
+      <input ref={input} type="file" accept=".stl,.obj,.ply,.3mf,.garage,.zip" multiple hidden onChange={(e) => { void loadFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
       <button className="ghost wide" onClick={loadSample}>Try the sample figure</button>
       {report && <RejoinReport report={report} />}
       {health && !report && (items.length > 1 || bodies > 1) && (
@@ -149,6 +166,7 @@ export function ChopPanel() {
     <div className="panel-body">
       <h2>Where to cut</h2>
       <p className="muted">Pick a plan. Click a seam in the 3D view to fine-tune it.</p>
+      <AskClaude />
       {plans.map((p) => (
         <button key={p.id} className={`plan ${p.id === selectedPlanId ? 'selected' : ''}`} onClick={() => selectPlan(p.id)}>
           <div className="plan-head">
@@ -157,7 +175,7 @@ export function ChopPanel() {
           </div>
           <div className="plan-tag">{p.preset.tagline}</div>
           <div className="plan-sum">{p.summary}</div>
-          <ScoreBar label="Hidden seams" value={p.scores.hidden} />
+          {p.scores.hidden !== null && <ScoreBar label="Hidden seams" value={p.scores.hidden} />}
           <ScoreBar label="Printability" value={p.scores.printability} />
           <ScoreBar label="Simplicity" value={p.scores.simplicity} />
         </button>
@@ -165,13 +183,37 @@ export function ChopPanel() {
       {!plans.length && <button className="primary wide" onClick={suggest}>Suggest cuts</button>}
       <SeamEditor />
       <div className="card">
-        <div className="card-title">{parts.filter((p) => p.kind === 'part').length} parts</div>
+        <div className="card-title">{(n => `${n} part${n === 1 ? '' : 's'}`)(parts.filter((p) => p.kind === 'part').length)}</div>
         {tooBig > 0
           ? <HealthBadge ok={false} label={`${tooBig} part${tooBig > 1 ? 's' : ''} still too big for the ${printer.name}`} />
           : <HealthBadge ok label={`Every part fits the ${printer.name}`} />}
       </div>
       <ExplodeSlider />
       <button className="primary wide" disabled={!parts.length} onClick={() => setStep('connect')}>Next: connectors</button>
+    </div>
+  );
+}
+
+function AskClaude() {
+  const note = useStore((s) => s.chopNote);
+  const setNote = useStore((s) => s.setChopNote);
+  const planning = useStore((s) => s.chopPlanning);
+  const plan = useStore((s) => s.planChop);
+  const cancel = useStore((s) => s.cancelChop);
+  const again = useStore((s) => s.plans.some((p) => p.preset.kind === 'claude'));
+  const busy = useStore((s) => !!s.busy);
+  const [can, setCan] = useState(false);
+  useEffect(() => { let live = true; void getSampler().then((s) => { if (live) setCan(!!s); }); return () => { live = false; }; }, []);
+  if (!can) return null;
+  return (
+    <div className="card ask">
+      <div className="card-title">{again ? 'Change the plan' : 'Let Claude plan it'}</div>
+      <p className="muted small">Claude looks at the model, names its parts and picks seams that are hard to notice.</p>
+      <textarea rows={2} maxLength={600} value={note} disabled={planning} onChange={(e) => setNote(e.target.value)}
+        placeholder={again ? 'Leave the arms on' : 'Optional: keep the face in one piece'} aria-label="Instructions for Claude" />
+      {planning
+        ? <div className="plan-wait"><span className="spinner" /> Claude is looking at the model. This can take a minute.<button className="ghost small" onClick={cancel}>Stop</button></div>
+        : <button className="primary wide" disabled={busy} onClick={() => void plan()}>{again ? 'Ask again' : 'Plan the cuts'}</button>}
     </div>
   );
 }
@@ -184,6 +226,7 @@ function SeamEditor() {
   const tiltCutBy = useStore((s) => s.tiltCutBy);
   const removeCut = useStore((s) => s.removeCut);
   const commitCuts = useStore((s) => s.commitCuts);
+  const setAcross = useStore((s) => s.setCutAcross);
   const base = useStore((s) => s.base);
   if (!cuts.length || !base) return null;
   const b = base.bounds;
@@ -204,7 +247,7 @@ function SeamEditor() {
           return (
             <li key={c.id} className={sel ? 'sel' : ''}>
               <button className="seam-title" onClick={() => selectCut(sel ? null : c.id)}>
-                <span>Seam {i + 1}</span>
+                <span>{c.frees ?? `Seam ${i + 1}`}</span>
                 <small>{c.reasons[0]}</small>
               </button>
               {sel && (
@@ -214,6 +257,7 @@ function SeamEditor() {
                     <input type="range" min={lo + 1} max={hi - 1} step={0.5} value={c.plane.offset}
                       onChange={(e) => moveCut(c.id, +e.target.value)} onPointerUp={() => commitCuts()} onKeyUp={() => commitCuts()} />
                   </label>
+                  <label className="check"><input type="checkbox" checked={!c.across} onChange={(e) => setAcross(c.id, !e.target.checked)} /> Cut only this spot, not everything in line with it</label>
                   <div className="row">
                     <button className="small" onClick={() => { tiltCutBy(c.id, u, -5); void commitCuts(); }}>Tilt -5°</button>
                     <button className="small" onClick={() => { tiltCutBy(c.id, u, 5); void commitCuts(); }}>Tilt +5°</button>
@@ -305,7 +349,7 @@ export function ConnectPanel() {
           <div className="card-title">Per seam</div>
           {cuts.map((c, i) => (
             <div key={c.id} className="row seam-row">
-              <span>Seam {i + 1}</span>
+              <span>{c.frees ?? `Seam ${i + 1}`}</span>
               <select value={c.connector?.type ?? ''} onChange={(e) => setCutConnector(c.id, e.target.value ? { type: e.target.value as ConnectorType } : null)}>
                 <option value="">Same as all</option>
                 {TYPES.map((t) => <option key={t} value={t}>{CONNECTOR_INFO[t].label}</option>)}

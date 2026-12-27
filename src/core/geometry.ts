@@ -204,15 +204,16 @@ export async function toSolid(input: TriMesh | TriMesh[], negatives: TriMesh[] =
     for (const c of cutters) c.delete();
     notes.add(`Applied ${cutters.length} cut-out part${cutters.length > 1 ? 's' : ''} from the project`);
   }
+  // Scans and exports often carry loose dust. Left in, every speck would count as a part.
   const parts = solid.decompose();
   if (parts.length > 1) {
-    // Drop specks that are almost certainly noise (dust-sized bits under 0.05 mm³).
-    const total = solid.volume();
-    const keep = parts.filter((p) => p.volume() > Math.min(0.05, total * 1e-4));
-    if (keep.length < parts.length) {
-      notes.add(`Removed ${parts.length - keep.length} loose speck${parts.length - keep.length > 1 ? 's' : ''}`);
+    const span = (m: Manifold) => { const b = m.boundingBox(); return Math.max(...b.max.map((v, k) => v - b.min[k])); };
+    const total = solid.volume(), limit = Math.max(1, span(solid) * 0.015);
+    const dust = parts.filter((p) => p.volume() < 0.05 || (span(p) < limit && p.volume() < total * 1e-4));
+    if (dust.length && dust.length < parts.length) {
+      notes.add(`Removed ${dust.length} loose speck${dust.length > 1 ? 's' : ''} (largest ${Math.max(...dust.map(span)).toFixed(1)} mm)`);
       const old = solid;
-      solid = wasm.Manifold.union(keep);
+      solid = wasm.Manifold.compose(parts.filter((p) => !dust.includes(p)));
       old.delete();
     }
   }
@@ -313,6 +314,13 @@ function nearestColors(mesh: TriMesh, tree: TriTree): Uint8Array {
   });
 }
 
+function triangleArea(p: Float32Array, idx: Uint32Array, t: number): number {
+  const a = idx[t * 3] * 3, b = idx[t * 3 + 1] * 3, c = idx[t * 3 + 2] * 3;
+  const ux = p[b] - p[a], uy = p[b + 1] - p[a + 1], uz = p[b + 2] - p[a + 2];
+  const vx = p[c] - p[a], vy = p[c + 1] - p[a + 1], vz = p[c + 2] - p[a + 2];
+  return Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx) / 2;
+}
+
 export function fromSolid(solid: Manifold): TriMesh {
   const m = solid.getMesh();
   const np = m.numProp;
@@ -328,15 +336,31 @@ export function fromSolid(solid: Manifold): TriMesh {
     }
   }
   const indices = new Uint32Array(m.triVerts);
-  // Surfaces made by tools (cut faces, connectors) have no color of their own: slot 0.
+  // Surfaces made by tools (cut faces, connectors) have no color of their own: they take the part's main one.
   let colors: Uint8Array | undefined;
+  const plain: [number, number][] = [];
+  const share = new Float64Array(MAX_SLOTS);
   for (let r = 0; r < m.runOriginalID.length; r++) {
     const slot = m.runOriginalID[r] - firstColorId;
-    if (slot < 0 || slot >= MAX_SLOTS) continue;
+    const from = m.runIndex[r] / 3, to = m.runIndex[r + 1] / 3;
+    if (slot < 0 || slot >= MAX_SLOTS) { plain.push([from, to]); continue; }
     colors ??= new Uint8Array(indices.length / 3);
-    colors.fill(slot, m.runIndex[r] / 3, m.runIndex[r + 1] / 3);
+    colors.fill(slot, from, to);
+    for (let t = from; t < to; t++) share[slot] += triangleArea(positions, indices, t);
+  }
+  if (colors && plain.length) {
+    const main = share.indexOf(Math.max(...share));
+    for (const [from, to] of plain) colors.fill(main, from, to);
   }
   return { positions, indices, ...(colors && { colors }) };
+}
+
+/** A lighter copy without colors. Color edges are kept as they are otherwise, which leaves a painted model almost as heavy. */
+export function simplified(solid: Manifold, tolerance: number): Manifold {
+  const plain = solid.asOriginal();
+  const light = plain.simplify(tolerance);
+  plain.delete();
+  return light;
 }
 
 /** Cross-section of a solid on a plane, in plane-local 2D coords (u, v). */

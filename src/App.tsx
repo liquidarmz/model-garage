@@ -46,6 +46,18 @@ export default function App() {
     };
   }, [loadFiles]);
 
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'z') return;
+      // Typing keeps its own undo.
+      if (e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && e.target.type !== 'range' && e.target.type !== 'checkbox')) return;
+      e.preventDefault();
+      void (e.shiftKey ? useStore.getState().redo() : useStore.getState().undo());
+    };
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  }, []);
+
   const panel = rejoin && step === 'drop' ? <RejoinPanel /> : mode === 'workshop' && step !== 'paint' && step !== 'print'
     ? <WorkshopPanel />
     : { drop: <DropPanel />, chop: <ChopPanel />, connect: <ConnectPanel />, paint: <PaintPanel />, print: <PrintPanel /> }[step];

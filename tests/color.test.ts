@@ -14,12 +14,17 @@ describe('colors carried by solids', () => {
     const cut = solid.subtract(wasm.Manifold.cube([5, 5, 100], true)).rotate([0, 0, 30]);
     expect(cut.volume()).toBeCloseTo(ball.subtract(wasm.Manifold.cube([5, 5, 100], true)).volume(), 1);
     const out = fromSolid(cut);
-    expect(new Set(out.colors)).toEqual(new Set([0, 1, 2]));
+    expect(new Set(out.colors)).toEqual(new Set([1, 2]));
+    const hole = new Set<number>(), c30 = Math.cos(Math.PI / 6), s30 = 0.5;
     for (let t = 0; t < out.colors!.length; t++) {
+      const [x, y] = [0, 1].map((k) => [0, 1, 2].reduce((n, v) => n + out.positions[out.indices[t * 3 + v] * 3 + k], 0) / 3);
+      // Walls of the hole are new surface: one color, the main one.
+      if (Math.max(...[x * c30 + y * s30, y * c30 - x * s30].map(Math.abs)) < 2.6) { hole.add(out.colors![t]); continue; }
       const z = (out.positions[out.indices[t * 3] * 3 + 2] + out.positions[out.indices[t * 3 + 1] * 3 + 2] + out.positions[out.indices[t * 3 + 2] * 3 + 2]) / 3;
       if (out.colors![t] === 1) expect(z).toBeGreaterThan(-3);
       if (out.colors![t] === 2) expect(z).toBeLessThan(3);
     }
+    expect(hole.size).toBe(1);
   });
 
   it('reads slicer paint codes back', () => {

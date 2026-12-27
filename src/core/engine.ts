@@ -1,14 +1,17 @@
 import type { Manifold } from 'manifold-3d';
-import { toSolid, fromSolid, solidBounds, getKernel, type Plane } from './geometry';
+import { toSolid, fromSolid, solidBounds, getKernel, simplified, type Plane } from './geometry';
 import { loadModelItems, type ModelItem } from './loaders';
 import { type TriMesh, type MeshHealth, analyzeMesh, shellTriangles, type Vec3 } from './mesh';
 import { RejoinSession, bestBottom, type MergeReport, type RejoinEdit, type RejoinState } from './rejoin';
 import type { PrinterProfile } from './printers';
-import { type SplitPlan, suggestPlans } from './smartcut';
+import { type SplitPlan, type PlanPreset, type Candidate, suggestPlans, shortlist, completePlan } from './smartcut';
 import { type CutSpec, type CutFace, type BuiltPart, buildParts, sectionAnchor } from './pipeline';
 import type { ConnectorSettings } from './connectors';
 import { layoutOnPlates, rotationBetween } from './orient';
 import { sampleFigure } from './samples';
+import { type ProjectInfo, isProject, packProject, unpackProject } from './project';
+import type { PaintSource } from './paintTransfer';
+import { type ExportObject, export3mf } from './export3mf';
 
 export interface Bounds { min: Vec3; max: Vec3 }
 
@@ -174,6 +177,47 @@ export class GeometryEngine {
     return suggestPlans(this.need(), printer);
   }
 
+  /** Distinct places to cut, plus a light copy of the model to draw them on. */
+  async cutChoices(): Promise<{ choices: Candidate[]; mesh: TriMesh }> {
+    this.progress('Looking for places to cut');
+    const base = this.need();
+    const choices = await shortlist(base);
+    if (base.numTri() <= 150_000) return { choices, mesh: fromSolid(base) };
+    const light = simplified(base, 0.1);
+    const mesh = fromSolid(light);
+    light.delete();
+    return { choices, mesh };
+  }
+
+  /** Check chosen cuts against the printer, adding any still needed to fit. */
+  async finishPlan(cuts: CutSpec[], printer: PrinterProfile, preset: PlanPreset): Promise<SplitPlan> {
+    this.progress('Checking the plan');
+    return completePlan(this.need(), printer, cuts, preset);
+  }
+
+  /** Pack the model, its cuts and its paint into one file. Zipping here keeps the page free and fast. */
+  async saveProject(info: ProjectInfo, paint: PaintSource[]): Promise<Uint8Array> {
+    return packProject(fromSolid(this.need()), info, paint);
+  }
+
+  /** Open a file: a saved project comes back with its cuts and paint. */
+  async open(name: string, data: ArrayBuffer): Promise<{ base: BaseData; project?: { info: ProjectInfo; paint: PaintSource[] } }> {
+    const zip = await isProject(data);
+    if (!zip) return { base: await this.load(name, data) };
+    this.progress(`Opening ${name}`);
+    const { whole, info, paint } = await unpackProject(zip);
+    this.items = [];
+    this.item = 0;
+    this.palette = null;
+    this.fileName = info.fileName;
+    const { solid } = await toSolid(whole);
+    return { base: await this.setBase(solid, info.fileName, info.repairs), project: { info, paint } };
+  }
+
+  async export3mf(objects: ExportObject[], palette: string[]): Promise<Uint8Array> {
+    return export3mf(objects, palette);
+  }
+
   async anchor(plane: Plane): Promise<Vec3 | null> {
     return sectionAnchor(this.need(), plane);
   }
@@ -259,4 +303,4 @@ function toPartData(p: BuiltPart): PartData {
 }
 
 /** Methods callable across the worker boundary. */
-export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose';
+export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose' | 'cutChoices' | 'finishPlan' | 'saveProject' | 'open' | 'export3mf';
