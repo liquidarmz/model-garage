@@ -3,8 +3,8 @@ import { fromSolid, solidBounds, solidFromMesh, toSolid, dot } from './geometry'
 import { TriTree } from './bvh';
 import { type FlatFace, type Fit, FaceFinder, combineFaces, fitFaces } from './flatFaces';
 import type { ModelItem } from './loaders';
-import { IDENTITY, type Mat4, invRigid, moveBy, mulMat, turnAbout } from './mat';
-import { type TriMesh, type Vec3, flipWinding, splitShells, transformMesh, triAdjacency, triangleNormalsAndAreas } from './mesh';
+import { IDENTITY, type Mat4, invRigid, mapPoint, moveBy, mulMat, turnAbout } from './mat';
+import { type TriMesh, type Vec3, pickTriangles, shellTriangles, splitShells, transformMesh, triAdjacency, triangleNormalsAndAreas } from './mesh';
 import { FILLER, type FlatSeam, fillContact, fillFlatSeam, findContact, flatSeam, plugSlot, sharedRegion } from './seam';
 
 /** Widest gap (lost layers) bridged between two matching flat faces, mm. */
@@ -295,7 +295,7 @@ export class RejoinSession {
             for (const f of fits) f.score += 0.2 * Math.min(1, this.alsoMeeting(m, f) / fa.area);
             fits.sort((x, y) => y.score - x.score);
             m.fits = fits.filter((f) => f.score > fits[0].score - 0.2);
-            m.sure = fits[0].score > 0.85 && !(m.fits[1]?.score > fits[0].score - 0.04);
+            m.sure = fits[0].score > 0.85 && !m.fits.some((f, i) => i > 0 && f.score > fits[0].score - 0.04 && !this.sameLook(m, m.fits[0], f));
             found.push(m);
           }
         }
@@ -310,6 +310,20 @@ export class RejoinSession {
       if (rival) m.sure = false;
     }
     return found;
+  }
+
+  /** True when two turns give the same result because one of the pieces is symmetric (a round leg, say). */
+  private sameLook(m: Match, f: Fit, g: Fit): boolean {
+    const still = (i: number, turn: Mat4) => {
+      const p = this.pieces[i].mesh.positions, tree = this.tree(i);
+      const step = 3 * Math.max(1, Math.floor(p.length / 3 / 150));
+      for (let v = 0; v < p.length; v += step) {
+        const q = mapPoint(turn, [p[v], p[v + 1], p[v + 2]]);
+        if (!tree.closest(q[0], q[1], q[2], 0.3)) return false;
+      }
+      return true;
+    };
+    return still(m.b, mulMat(invRigid(g.matrix), f.matrix)) || still(m.a, mulMat(g.matrix, invRigid(f.matrix)));
   }
 
   /** Area of other flat faces that come together when a match is applied. */
@@ -545,48 +559,42 @@ export class RejoinSession {
     this.progress('Fusing into one piece');
     let solid = wasm.Manifold.union(parts);
     for (const p of parts) p.delete();
-    const total = solid.volume();
-    const shells = solid.decompose();
-    const bodies: Manifold[] = [], hollows: Manifold[] = [];
-    let cavitiesFilled = 0, crumbsRemoved = 0;
-    for (const s of shells) {
-      const v = s.volume();
-      if (v < 0) {
-        // Connector pockets and trapped gaps are small; a big void is a hollow model.
-        if (-v > 3000 && -v > total * 0.015) hollows.push(s);
-        else { if (v < -0.01) cavitiesFilled++; s.delete(); }
-      } else if (v < Math.min(0.5, total * 1e-4)) { crumbsRemoved++; s.delete(); } else bodies.push(s);
-    }
+    let mesh = fromSolid(solid);
     solid.delete();
-    solid = bodies.length === 1 ? bodies[0].translate([0, 0, 0]) : wasm.Manifold.union(bodies);
-    for (const h of hollows) {
-      const tool = new wasm.Manifold(new wasm.Mesh({ numProp: 3, ...meshArrays(flipWinding(fromSolid(h))) }));
-      const cut = solid.subtract(tool);
-      solid.delete(); tool.delete(); h.delete();
-      solid = cut;
+    // Sort the result's shells: real bodies, hidden cavities, hollows worth keeping, and crumbs.
+    const shells = shellTriangles(mesh).map((tris) => ({ tris, volume: shellVolume(mesh, tris) }));
+    const main = shells.reduce((m, s) => (s.volume > m.volume ? s : m));
+    const keep = [main];
+    let bodies = 1, hollowsKept = 0, cavitiesFilled = 0, crumbsRemoved = 0;
+    for (const s of shells) {
+      if (s === main || Math.abs(s.volume) < 0.01) continue;
+      if (s.volume < 0) {
+        // Connector pockets and trapped gaps are small; a big void is a hollow model.
+        if (-s.volume > 3000 && -s.volume > main.volume * 0.015) { hollowsKept++; keep.push(s); } else cavitiesFilled++;
+      } else if (s.volume < Math.min(0.5, main.volume * 1e-4)) crumbsRemoved++;
+      else { bodies++; keep.push(s); }
     }
-    for (const b of bodies) b.delete();
-    const weakest = seams.reduce((w, s) => Math.min(w, this.fused(solid, s)), 1);
+    if (bodies > 1) {
+      // Something loose inside a cavity (a forgotten pin) is swallowed when the cavity is filled.
+      const skin = new TriTree(pickTriangles(mesh, main.tris));
+      for (const s of keep.slice(1)) {
+        const v = mesh.indices[s.tris[0] * 3] * 3;
+        if (s.volume > 0 && !hollowsKept && skin.inside([mesh.positions[v], mesh.positions[v + 1], mesh.positions[v + 2]])) { keep.splice(keep.indexOf(s), 1); bodies--; }
+      }
+    }
+    if (keep.length < shells.length) {
+      const tris: number[] = [];
+      for (const s of keep) for (const t of s.tris) tris.push(t);
+      mesh = pickTriangles(mesh, tris);
+    }
     // Seam filler takes the color of the surface around it.
-    const mesh = fromSolid(solid);
-    if (mesh.colors) {
-      blendFiller(mesh);
-      solid.delete();
-      solid = solidFromMesh(wasm, mesh);
-    }
-    // Fusing can leave empty flakes on a seam; drop them.
-    const left = solid.decompose();
-    const real = left.filter((s) => Math.abs(s.volume()) > 0.01);
-    const count = real.filter((s) => s.volume() > 0).length;
-    if (real.length < left.length) {
-      const whole = wasm.Manifold.compose(real);
-      solid.delete();
-      solid = whole;
-    }
-    for (const s of left) s.delete();
+    if (mesh.colors) blendFiller(mesh);
+    solid = solidFromMesh(wasm, mesh);
+    if (solid.status() !== 'NoError') throw new Error('The pieces could not be fused into a clean solid.');
+    const weakest = seams.reduce((w, s) => Math.min(w, this.fused(solid, s)), 1);
     return {
       solid,
-      report: { bodies: count, gapsClosed, widestGap, cavitiesFilled, hollowsKept: hollows.length, crumbsRemoved, weakest, leftOut: this.pieces.filter((_, i) => !use[i]).map((p) => p.name) },
+      report: { bodies, gapsClosed, widestGap, cavitiesFilled, hollowsKept, crumbsRemoved, weakest, leftOut: this.pieces.filter((_, i) => !use[i]).map((p) => p.name) },
     };
   }
 
@@ -634,7 +642,16 @@ const matchable = (p: Piece) => [...p.combined, ...p.faces];
 
 const matchKey = (m: Match) => [`${m.a}@${m.fa.center.map((x) => x.toFixed(2))}`, `${m.b}@${m.fb.center.map((x) => x.toFixed(2))}`].sort().join('|');
 
-const meshArrays = (m: TriMesh) => ({ vertProperties: m.positions, triVerts: m.indices });
+function shellVolume(m: TriMesh, tris: number[]): number {
+  const p = m.positions, o = m.indices[tris[0] * 3] * 3;
+  const at = (t: number, k: number): Vec3 => { const v = m.indices[t * 3 + k] * 3; return [p[v] - p[o], p[v + 1] - p[o + 1], p[v + 2] - p[o + 2]]; };
+  let sum = 0;
+  for (const t of tris) {
+    const a = at(t, 0), b = at(t, 1), c = at(t, 2);
+    sum += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+  }
+  return sum / 6;
+}
 
 function boxesMeet(a: Manifold, b: Manifold, pad: number): boolean {
   const p = a.boundingBox(), q = b.boundingBox();

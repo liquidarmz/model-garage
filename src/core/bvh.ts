@@ -126,6 +126,13 @@ export class TriTree {
     }
     return hits.sort((x, y) => x - y);
   }
+
+  /** Inside test by majority vote over three axes, so a few holes don't flip the answer. */
+  inside(pt: Vec3): boolean {
+    let votes = 0;
+    for (let k = 0; k < 3; k++) votes += this.crossings(pt, k).filter((h) => h > pt[k]).length & 1;
+    return votes >= 2;
+  }
 }
 
 /** Closest point on triangle `t` (Ericson); writes it to `out` and returns the squared distance. */

@@ -1,12 +1,13 @@
 import type { Manifold } from 'manifold-3d';
 import { toSolid, fromSolid, solidBounds, getKernel, type Plane } from './geometry';
 import { loadModelItems, type ModelItem } from './loaders';
-import { type TriMesh, type MeshHealth, analyzeMesh, type Vec3 } from './mesh';
+import { type TriMesh, type MeshHealth, analyzeMesh, shellTriangles, type Vec3 } from './mesh';
+import { RejoinSession, bestBottom, type MergeReport, type RejoinEdit, type RejoinState } from './rejoin';
 import type { PrinterProfile } from './printers';
 import { type SplitPlan, suggestPlans } from './smartcut';
 import { type CutSpec, type CutFace, type BuiltPart, buildParts, sectionAnchor } from './pipeline';
 import type { ConnectorSettings } from './connectors';
-import { layoutOnPlates } from './orient';
+import { layoutOnPlates, rotationBetween } from './orient';
 import { sampleFigure } from './samples';
 
 export interface Bounds { min: Vec3; max: Vec3 }
@@ -30,6 +31,10 @@ export interface BaseData {
   repairs: string[];
   bounds: Bounds;
   part: PartData;
+  /** Filament colors that came with the file. */
+  palette: string[] | null;
+  /** Separate bodies in the loaded object (more than one means it may have arrived in pieces). */
+  bodies: number;
 }
 
 export interface BuildData {
@@ -59,6 +64,8 @@ export class GeometryEngine {
   private items: ModelItem[] = [];
   private item = 0;
   private repairs: string[] = [];
+  private palette: string[] | null = null;
+  private rejoin: RejoinSession | null = null;
   progress: Progress = () => {};
 
   async load(name: string, buffer: ArrayBuffer): Promise<BaseData> {
@@ -66,6 +73,7 @@ export class GeometryEngine {
     this.items = await loadModelItems(name, buffer);
     this.fileName = name;
     // Start with the biggest object; the others can be picked afterwards.
+    this.palette = this.items.find((i) => i.palette)?.palette ?? null;
     const tris = this.items.map(itemTriangles);
     return this.pickItem(tris.indexOf(Math.max(...tris)));
   }
@@ -85,6 +93,7 @@ export class GeometryEngine {
     this.progress('Building the sample figure');
     this.items = [];
     this.item = 0;
+    this.palette = null;
     return this.setBase(await sampleFigure(height), `Sample figure (${height} mm)`, []);
   }
 
@@ -98,6 +107,66 @@ export class GeometryEngine {
     const n: Vec3 = [0, 0, 0];
     n[axis] = 1;
     return this.setBase(base.mirror(n), this.label, this.repairs);
+  }
+
+  /** Start rejoining: from several files, or from the objects in the file that is already open. */
+  async rejoinOpen(files: { name: string; buffer: ArrayBuffer }[] | null): Promise<RejoinState & { meshes: TriMesh[] }> {
+    let items = this.items;
+    if (files) {
+      items = [];
+      for (const f of files) {
+        this.progress(`Reading ${f.name}`);
+        items.push(...(await loadModelItems(f.name, f.buffer)));
+      }
+      mergePalettes(items);
+    }
+    const session = new RejoinSession(await getKernel());
+    session.progress = (l) => this.progress(l);
+    try {
+      await session.open(items);
+    } catch (e) {
+      session.dispose();
+      throw e;
+    }
+    this.rejoin?.dispose();
+    this.rejoin = session;
+    return { ...session.state(), meshes: session.meshes() };
+  }
+
+  async rejoinEdit(edit: RejoinEdit): Promise<RejoinState> {
+    if (!this.rejoin) throw new Error('Nothing is being rejoined.');
+    return this.rejoin.edit(edit);
+  }
+
+  /** Fuse the pieces and make the result the open model. */
+  async rejoinMerge(name: string, reach: number, palette: string[]): Promise<{ base: BaseData; report: MergeReport }> {
+    if (!this.rejoin) throw new Error('Nothing is being rejoined.');
+    const { solid, report } = this.rejoin.merge({ reach });
+    let up = solid;
+    if (this.rejoin.moved) {
+      // Pieces kept the main part's print position, which is rarely right for the whole model.
+      this.progress('Finding the best side to stand on');
+      const bottom = bestBottom(fromSolid(solid));
+      if (bottom) { up = solid.transform(rotationBetween(bottom, [0, 0, -1]) as never); solid.delete(); }
+    }
+    this.items = [];
+    this.item = 0;
+    this.palette = palette;
+    const base = await this.setBase(up, name, []);
+    this.rejoin.dispose();
+    this.rejoin = null;
+    return { base, report };
+  }
+
+  async rejoinClose(): Promise<void> {
+    this.rejoin?.dispose();
+    this.rejoin = null;
+  }
+
+  async turn(axis: 0 | 1 | 2): Promise<BaseData> {
+    const r: Vec3 = [0, 0, 0];
+    r[axis] = 90;
+    return this.setBase(this.need().rotate(r), this.label, this.repairs);
   }
 
   async suggest(printer: PrinterProfile): Promise<SplitPlan[]> {
@@ -159,8 +228,26 @@ export class GeometryEngine {
     this.parts = [whole];
     const part = toPartData(whole);
     const items = this.items.map((i) => ({ name: i.name, triangles: itemTriangles(i) }));
-    return { fileName: name, items, item: this.item, health: analyzeMesh(part.mesh), repairs, bounds: part.bounds, part };
+    return { fileName: name, items, item: this.item, health: analyzeMesh(part.mesh), repairs, bounds: part.bounds, part, palette: this.palette, bodies: countBodies(part.mesh) };
   }
+}
+
+/** Bodies big enough to be a piece of the model rather than debris. */
+function countBodies(m: TriMesh): number {
+  const sizes = shellTriangles(m).map((t) => t.length);
+  const biggest = Math.max(...sizes);
+  return sizes.filter((n) => n >= Math.max(8, biggest * 0.01)).length;
+}
+
+/** Files opened together each bring their own filament list; give them one shared list. */
+function mergePalettes(items: ModelItem[]) {
+  const shared: string[] = [];
+  for (const i of items) {
+    if (!i.palette) continue;
+    const slot = i.palette.map((c) => { const at = shared.indexOf(c); return at >= 0 ? at : shared.push(c) - 1; });
+    for (const m of i.parts) if (m.colors) m.colors = m.colors.map((c) => slot[c] ?? 0);
+  }
+  if (shared.length) for (const i of items) i.palette = shared;
 }
 
 function itemTriangles(i: ModelItem): number {
@@ -172,4 +259,4 @@ function toPartData(p: BuiltPart): PartData {
 }
 
 /** Methods callable across the worker boundary. */
-export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'dispose';
+export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose';

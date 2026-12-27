@@ -395,7 +395,21 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
     if (item.parts.length) items.push(item);
   }
   if (!items.length) throw new Error('This 3MF has no mesh data');
+  dropUnusedFilaments(items);
   return items;
+}
+
+/** Projects often list filaments no part uses; renumber so only the used ones take up slots. */
+function dropUnusedFilaments(items: ModelItem[]) {
+  const meshes = items.flatMap((i) => i.parts).filter((m) => m.colors);
+  const used = new Set<number>();
+  for (const m of meshes) for (const c of m.colors!) used.add(c);
+  if (!used.size) return;
+  const order = [...used].sort((a, b) => a - b);
+  const slot = new Uint8Array(256);
+  order.forEach((c, i) => { slot[c] = i; });
+  for (const m of meshes) m.colors = m.colors!.map((c) => slot[c]);
+  for (const i of items) if (i.palette) i.palette = order.map((c) => i.palette![c] ?? '#CCCCCC');
 }
 
 /** Load a model file as its printable items (one item for STL/OBJ/PLY). */

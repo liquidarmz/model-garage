@@ -143,3 +143,15 @@ label.check { display: flex; gap: 8px; align-items: center; font-size: 13px; mar
 .plan-colors .plan-name { flex: 1; min-width: 0; background: transparent; border: 1px solid transparent; border-radius: 4px; color: inherit; padding: 2px 4px; font: inherit; font-size: 13px; }
 .plan-colors .plan-name:hover, .plan-colors .plan-name:focus { border-color: rgba(255,255,255,.15); outline: none; }
 .plan-colors small { color: var(--muted, #9aa3b2); width: 34px; text-align: right; }
+
+.piece-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; font-size: 13px; }
+.piece-list li { display: flex; align-items: center; gap: 4px 8px; flex-wrap: wrap; }
+.piece-list label.check { flex: 1; min-width: 0; margin: 0; }
+.piece-list label.check span { overflow-wrap: anywhere; }
+.piece-list small { color: var(--muted); }
+.piece-list small.notes { flex-basis: 100%; padding-left: 21px; }
+.piece-list em { color: var(--warn); font-style: normal; font-size: 12px; }
+.piece-color { display: inline-flex; align-items: center; gap: 6px; }
+.piece-color i { width: 14px; height: 14px; border-radius: 4px; border: 1px solid var(--line); }
+.piece-color select { background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 3px 5px; font-size: 12px; }
+.seam-title small.look { color: var(--warn); }

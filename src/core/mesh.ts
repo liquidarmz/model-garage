@@ -240,8 +240,8 @@ export function triAdjacency(m: TriMesh): Int32Array {
   return adj;
 }
 
-/** Split a mesh into its connected shells. */
-export function splitShells(m: TriMesh): TriMesh[] {
+/** Triangles of each connected shell. */
+export function shellTriangles(m: TriMesh): number[][] {
   const nv = m.positions.length / 3;
   const parent = new Uint32Array(nv).map((_, i) => i);
   const root = (v: number) => { while (parent[v] !== v) { parent[v] = parent[parent[v]]; v = parent[v]; } return v; };
@@ -256,7 +256,12 @@ export function splitShells(m: TriMesh): TriMesh[] {
     const g = groups.get(r);
     if (g) g.push(t); else groups.set(r, [t]);
   }
-  return [...groups.values()].map((tris) => pickTriangles(m, tris));
+  return [...groups.values()];
+}
+
+/** Split a mesh into its connected shells. */
+export function splitShells(m: TriMesh): TriMesh[] {
+  return shellTriangles(m).map((tris) => pickTriangles(m, tris));
 }
 
 /** A mesh made of only the listed triangles, with unused vertices dropped. */

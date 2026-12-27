@@ -5,51 +5,12 @@ import * as THREE from 'three';
 import { useStore, type PartView, type PlacedView } from './store';
 import { planeBasis } from '../core/geometry';
 import { plateOrigin } from '../core/printers';
+import { RejoinScene } from './RejoinScene';
+import { useColoredGeometry } from './coloredGeometry';
 import { viewRegistry } from './viewRegistry';
-import type { TriMesh, Vec3 } from '../core/mesh';
+import type { Vec3 } from '../core/mesh';
 
 const PART_TINTS = ['#9FB7D9', '#E0A96D', '#9CCB9A', '#D99AB5', '#C9B6E4', '#E6D27A', '#8FD1CF', '#E39A8D'];
-
-/** Non-indexed geometry with per-vertex colors, one color per triangle. */
-function useColoredGeometry(mesh: TriMesh, colors: Uint8Array, palette: string[], version: number, tint?: string) {
-  const geom = useMemo(() => {
-    const g = new THREE.BufferGeometry();
-    const n = mesh.indices.length;
-    const pos = new Float32Array(n * 3);
-    for (let i = 0; i < n; i++) {
-      const v = mesh.indices[i] * 3;
-      pos[i * 3] = mesh.positions[v];
-      pos[i * 3 + 1] = mesh.positions[v + 1];
-      pos[i * 3 + 2] = mesh.positions[v + 2];
-    }
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    g.computeVertexNormals();
-    g.computeBoundingBox();
-    g.computeBoundingSphere();
-    return g;
-  }, [mesh]);
-  useEffect(() => {
-    const attr = geom.getAttribute('color') as THREE.BufferAttribute;
-    const arr = attr.array as Float32Array;
-    const pal = palette.map((c) => new THREE.Color(c));
-    const tintC = tint ? new THREE.Color(tint) : null;
-    const tris = colors.length;
-    for (let t = 0; t < tris; t++) {
-      const slot = colors[t];
-      // Unpainted (slot 0) shows the part's tint while chopping so parts are easy to tell apart.
-      const c = slot === 0 && tintC ? tintC : pal[slot] ?? pal[0];
-      for (let k = 0; k < 3; k++) {
-        arr[(t * 3 + k) * 3] = c.r;
-        arr[(t * 3 + k) * 3 + 1] = c.g;
-        arr[(t * 3 + k) * 3 + 2] = c.b;
-      }
-    }
-    attr.needsUpdate = true;
-  }, [geom, colors, palette, version, tint]);
-  useEffect(() => () => geom.dispose(), [geom]);
-  return geom;
-}
 
 function PartMesh({ part, offset, tint, selected }: { part: PartView; offset: Vec3; tint?: string; selected: boolean }) {
   const palette = useStore((s) => s.palette);
@@ -180,8 +141,10 @@ function FitCamera() {
   const step = useStore((s) => s.step);
   const printer = useStore((s) => s.printer);
   const placed = useStore((s) => s.placed);
+  const rejoining = useStore((s) => !!s.rejoin);
   const { camera, controls } = useThree() as unknown as { camera: THREE.PerspectiveCamera; controls: { target: THREE.Vector3; update(): void } | null };
   useEffect(() => {
+    if (rejoining && step === 'drop') return; // RejoinScene frames its own pieces
     let center = new THREE.Vector3(0, 0, 0);
     let size = 200;
     if (step === 'print' && placed.length) {
@@ -208,7 +171,7 @@ function FitCamera() {
       controls.target.copy(target);
       controls.update();
     }
-  }, [base, step, placed.length, printer, camera, controls]);
+  }, [base, step, placed.length, printer, camera, controls, rejoining]);
   return null;
 }
 
@@ -229,6 +192,7 @@ export default function Viewport() {
   const selectedPartId = useStore((s) => s.selectedPartId);
   const selectPart = useStore((s) => s.selectPart);
   const base = useStore((s) => s.base);
+  const rejoin = useStore((s) => s.rejoin);
 
   const offsets = useMemo(() => {
     const out = new Map<string, Vec3>();
@@ -267,7 +231,7 @@ export default function Viewport() {
       <directionalLight position={[-400, 200, -300]} intensity={0.5} />
       <group rotation={[-Math.PI / 2, 0, 0]}>
         <Plate />
-        {step === 'print' && placed.length
+        {rejoin && step === 'drop' ? <RejoinScene view={rejoin} /> : step === 'print' && placed.length
           ? placed.map((p) => <PlacedMesh key={p.id} p={p} />)
           : parts.map((p) => {
               const tint = tints.get(p.id);

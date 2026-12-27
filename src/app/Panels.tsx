@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore, STEPS } from './store';
 import { getSampler } from './colorPlan';
+import { RejoinReport } from './Rejoin';
 import { PRINTERS } from '../core/printers';
 import { CONNECTOR_INFO, type ConnectorType } from '../core/connectors';
 import { planeBasis } from '../core/geometry';
@@ -53,7 +54,10 @@ export function TopBar() {
 }
 
 export function DropPanel() {
-  const loadFile = useStore((s) => s.loadFile);
+  const loadFiles = useStore((s) => s.loadFiles);
+  const openRejoin = useStore((s) => s.openRejoin);
+  const bodies = useStore((s) => s.bodies);
+  const report = useStore((s) => s.rejoinReport);
   const loadSample = useStore((s) => s.loadSample);
   const health = useStore((s) => s.health);
   const fileName = useStore((s) => s.fileName);
@@ -68,10 +72,18 @@ export function DropPanel() {
   return (
     <div className="panel-body">
       <h2>Drop a model</h2>
-      <p className="muted">STL, OBJ, PLY or 3MF. Drag it anywhere onto the window.</p>
+      <p className="muted">STL, OBJ, PLY or 3MF. Drag it anywhere onto the window. If a model came in pieces, pick or drop all its files at once to rejoin them.</p>
       <button className="primary wide" onClick={() => input.current?.click()}>Choose a file</button>
-      <input ref={input} type="file" accept=".stl,.obj,.ply,.3mf" hidden onChange={(e) => e.target.files?.[0] && loadFile(e.target.files[0])} />
+      <input ref={input} type="file" accept=".stl,.obj,.ply,.3mf" multiple hidden onChange={(e) => { void loadFiles([...(e.target.files ?? [])]); e.target.value = ''; }} />
       <button className="ghost wide" onClick={loadSample}>Try the sample figure</button>
+      {report && <RejoinReport report={report} />}
+      {health && !report && (items.length > 1 || bodies > 1) && (
+        <div className="card">
+          <div className="card-title">Did this model arrive in pieces?</div>
+          <p className="muted small">{items.length > 1 ? `The file holds ${items.length} objects.` : `This object is made of ${bodies} separate bodies.`} Rejoin works out how they fit, closes the gaps and makes one solid part.</p>
+          <button className="primary wide" onClick={() => openRejoin(null)}>Rejoin the pieces</button>
+        </div>
+      )}
       {items.length > 1 && (
         <div className="card">
           <div className="card-title">This file has {items.length} objects</div>
@@ -99,7 +111,13 @@ export function DropPanel() {
           {repairs.length > 0 && <ul className="fixes">{repairs.map((r) => <li key={r}>{r}</li>)}</ul>}
         </div>
       )}
-      {health && <button className="primary wide" onClick={() => setStep('chop')}>Next: chop</button>}
+      {health && report && (
+        <>
+          <button className="primary wide" onClick={() => setStep('paint')}>Next: paint</button>
+          <button className="ghost wide" onClick={() => setStep('print')}>Go straight to print</button>
+        </>
+      )}
+      {health && <button className={report ? 'ghost wide' : 'primary wide'} onClick={() => setStep('chop')}>{report ? 'Cut it again somewhere else' : 'Next: chop'}</button>}
     </div>
   );
 }
@@ -485,7 +503,7 @@ export function PrintPanel() {
       <h2>Print</h2>
       <p className="muted">Each part sits on its flat cut face, laid out for the {printer.name}.</p>
       <div className="card">
-        <div className="card-title">{placed.length} pieces on {plates} plate{plates === 1 ? '' : 's'}</div>
+        <div className="card-title">{placed.length} piece{placed.length === 1 ? '' : 's'} on {plates} plate{plates === 1 ? '' : 's'}</div>
         <ul className="part-list">
           {parts.map((p) => (
             <li key={p.id}><span>{p.name}</span><small>{sizeStr(p.size)}</small>{p.kind === 'part' && !p.fits && <em>too big</em>}</li>
@@ -520,6 +538,7 @@ export function WorkshopPanel() {
   const addManualCut = useStore((s) => s.addManualCut);
   const scaleModel = useStore((s) => s.scaleModel);
   const mirrorModel = useStore((s) => s.mirrorModel);
+  const turnModel = useStore((s) => s.turnModel);
   const cuts = useStore((s) => s.cuts);
   const [axis, setAxis] = useState<0 | 1 | 2>(2);
   const [pos, setPos] = useState(50);
@@ -556,6 +575,9 @@ export function WorkshopPanel() {
           <button className="small" onClick={() => scaleModel(0.5)}>50%</button>
           <button className="small" onClick={() => scaleModel(2)}>200%</button>
           <button className="small" onClick={() => mirrorModel(0)}>Mirror X</button>
+        </div>
+        <div className="row">
+          {(['X', 'Y', 'Z'] as const).map((a, i) => <button key={a} className="small" onClick={() => turnModel(i as 0 | 1 | 2)}>Turn 90° {a}</button>)}
         </div>
       </div>
       <div className="card coming">

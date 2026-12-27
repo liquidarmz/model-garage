@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import Viewport from './app/Viewport';
 import { useStore } from './app/store';
+import { RejoinPanel } from './app/Rejoin';
 import { TopBar, DropPanel, ChopPanel, ConnectPanel, PaintPanel, PrintPanel, WorkshopPanel } from './app/Panels';
 
 export default function App() {
@@ -10,7 +11,8 @@ export default function App() {
   const error = useStore((s) => s.error);
   const notice = useStore((s) => s.notice);
   const dismiss = useStore((s) => s.dismissNotice);
-  const loadFile = useStore((s) => s.loadFile);
+  const loadFiles = useStore((s) => s.loadFiles);
+  const rejoin = useStore((s) => s.rejoin);
   const base = useStore((s) => s.base);
   const picture = useStore((s) => s.picture);
   const pictureOpacity = useStore((s) => s.pictureOpacity);
@@ -32,7 +34,7 @@ export default function App() {
       if (f.type.startsWith('image/') && useStore.getState().base) {
         void useStore.getState().setPicture(f);
         useStore.getState().setStep('paint');
-      } else void loadFile(f);
+      } else void loadFiles([...e.dataTransfer!.files].filter((x) => !x.type.startsWith('image/')));
     };
     window.addEventListener('dragover', over);
     window.addEventListener('dragleave', leave);
@@ -42,9 +44,9 @@ export default function App() {
       window.removeEventListener('dragleave', leave);
       window.removeEventListener('drop', drop);
     };
-  }, [loadFile]);
+  }, [loadFiles]);
 
-  const panel = mode === 'workshop' && step !== 'paint' && step !== 'print'
+  const panel = rejoin && step === 'drop' ? <RejoinPanel /> : mode === 'workshop' && step !== 'paint' && step !== 'print'
     ? <WorkshopPanel />
     : { drop: <DropPanel />, chop: <ChopPanel />, connect: <ConnectPanel />, paint: <PaintPanel />, print: <PrintPanel /> }[step];
 
@@ -62,12 +64,13 @@ export default function App() {
               style={{ opacity: showPlan && planPreview ? Math.max(pictureOpacity, 0.7) : pictureOpacity, transform: `translate(${pictureOffset[0] * 100}%, ${pictureOffset[1] * 100}%) scale(${pictureScale})` }}
             />
           )}
-          {!base && !busy && (
+          {!base && !rejoin && !busy && (
             <div className="empty">
               <div className="empty-box">
                 <div className="empty-icon">⬇</div>
                 <div>Drop a model here</div>
                 <small>STL · OBJ · PLY · 3MF</small>
+                <small>Model in pieces? Drop all its files together.</small>
               </div>
             </div>
           )}

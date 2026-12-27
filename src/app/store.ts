@@ -7,6 +7,7 @@ import { type ConnectorSettings, DEFAULT_CONNECTOR } from '../core/connectors';
 import { PaintTarget, DEFAULT_PALETTE } from '../core/paint';
 import { export3mf } from '../core/export3mf';
 import type { BaseData, Bounds, PartData } from '../core/engine';
+import type { JointInfo, MergeReport, PieceInfo, RejoinEdit, RejoinState } from '../core/rejoin';
 import { createEngine } from './engineClient';
 import * as THREE from 'three';
 import { viewRegistry } from './viewRegistry';
@@ -56,6 +57,19 @@ export interface PlacedView {
   plate: number;
 }
 
+/** A model being put back together (see RejoinPanel). */
+export interface RejoinView {
+  name: string;
+  pieces: (PieceInfo & { mesh: TriMesh })[];
+  joints: JointInfo[];
+  /** Widest curved gap to close, mm. */
+  reach: number;
+  spread: number;
+  selected: number | null;
+  /** Joining by hand: waiting for clicks on two cut faces. */
+  picking: { piece: number; point: Vec3 }[] | null;
+}
+
 interface State {
   mode: Mode;
   step: Step;
@@ -71,6 +85,10 @@ interface State {
   /** Objects in the loaded file (3MF projects can hold several). */
   items: { name: string; triangles: number }[];
   item: number;
+  /** Separate bodies in the loaded object. */
+  bodies: number;
+  rejoin: RejoinView | null;
+  rejoinReport: MergeReport | null;
   plans: SplitPlan[];
   selectedPlanId: string | null;
   cuts: CutSpec[];
@@ -107,6 +125,16 @@ interface State {
   setStep(s: Step): void;
   setPrinter(id: string): void;
   loadFile(file: File): Promise<void>;
+  /** Open one model, or several files that are pieces of the same model. */
+  loadFiles(files: File[]): Promise<void>;
+  openRejoin(files: File[] | null): Promise<void>;
+  editRejoin(edit: RejoinEdit): Promise<void>;
+  setRejoin(patch: Partial<Pick<RejoinView, 'reach' | 'spread' | 'selected' | 'picking'>>): void;
+  pickRejoinFace(piece: number, point: Vec3): void;
+  colorPieces(): Promise<void>;
+  finishRejoin(): Promise<void>;
+  closeRejoin(): void;
+  turnModel(axis: 0 | 1 | 2): Promise<void>;
   loadSample(): Promise<void>;
   pickItem(index: number): Promise<void>;
   suggest(): Promise<void>;
@@ -196,16 +224,36 @@ function applyRigid(m: TriMesh, T: THREE.Matrix4 | null): TriMesh | null {
   return { positions: out, indices: m.indices };
 }
 
+/** Shared start of several file names ("mask_left.stl", "mask_right.stl" -> "mask"). */
+function commonName(names: string[]): string {
+  const stems = names.map((n) => n.replace(/\.[^.]+$/, ''));
+  let n = 0;
+  while (n < stems[0].length && stems.every((s) => s[n] === stems[0][n])) n++;
+  let start = stems[0].slice(0, n);
+  // Don't stop halfway through a word ("figure_Part1", "figure_Pin1" share "figure_P").
+  if (/\w/.test(stems[0][n] ?? '') && /[\s_\-.(]/.test(start)) start = start.replace(/[^\s_\-.(]+$/, '');
+  return start.replace(/[\s_\-.(]+$/, '') || stems[0];
+}
+
 const yieldFrame = () => new Promise((r) => setTimeout(r, 30));
 
 function makePartView(p: PartData, printer: PrinterProfile, slot = 0): PartView {
   const b = p.bounds;
   const size: Vec3 = [b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]];
-  const paint = new PaintTarget(p.mesh);
+  const paint = new PaintTarget(p.mesh, p.mesh.colors?.slice());
   if (slot) paint.fillAll(slot);
   return { ...p, paint, size, fits: fitsPrinterAnyOrientation(size, printer), version: 0 };
 }
 export type { CutFace };
+
+/** Take over a file's filament colors, keeping spare default colors after them. */
+function paletteFrom(colors: string[] | null, s: State): Partial<State> {
+  if (!colors?.length) return {};
+  return {
+    palette: [...colors, ...DEFAULT_PALETTE.slice(colors.length)],
+    slotCount: Math.max(colors.length, Math.min(s.slotCount, s.printer.maxColors)),
+  };
+}
 
 let rebuildToken = 0;
 let planAbort: AbortController | null = null;
@@ -237,9 +285,14 @@ export const useStore = create<State>((set, get) => {
     set({ parts, warnings: res.warnings, connectorsApplied: withConnectors, placed: [] });
   };
 
+  const showRejoin = (state: RejoinState) => set((s) => (s.rejoin
+    ? { rejoin: { ...s.rejoin, joints: state.joints, pieces: s.rejoin.pieces.map((p, i) => ({ ...p, ...state.pieces[i] })) } }
+    : {}));
+
   const setBase = (d: BaseData) => {
     set({
-      base: { bounds: d.bounds }, fileName: d.fileName, health: d.health, repairs: d.repairs, items: d.items, item: d.item,
+      base: { bounds: d.bounds }, fileName: d.fileName, health: d.health, repairs: d.repairs, items: d.items, item: d.item, bodies: d.bodies, rejoin: null, rejoinReport: null,
+      ...paletteFrom(d.palette, get()),
       plans: [], selectedPlanId: null, cuts: [], selectedCutId: null, connectorsApplied: false,
       parts: [makePartView(d.part, get().printer)],
       warnings: [], placed: [], selectedPartId: null, explode: 0,
@@ -259,6 +312,9 @@ export const useStore = create<State>((set, get) => {
     repairs: [],
     items: [],
     item: 0,
+    bodies: 1,
+    rejoin: null,
+    rejoinReport: null,
     plans: [],
     selectedPlanId: null,
     cuts: [],
@@ -314,7 +370,65 @@ export const useStore = create<State>((set, get) => {
         setBase(await engine.load(file.name, buf));
       });
       // With several objects in the file, stay here so the user can pick one.
-      if (get().base && get().items.length <= 1) get().setStep('chop');
+      if (get().base && get().items.length <= 1 && get().bodies <= 1) get().setStep('chop');
+    },
+    loadFiles: async (files) => {
+      if (files.length > 1) await get().openRejoin(files);
+      else if (files[0]) await get().loadFile(files[0]);
+    },
+    openRejoin: async (files) => {
+      set({ step: 'drop', mode: 'chop' });
+      await run('Reading the pieces', async () => {
+        const data = files && (await Promise.all(files.map(async (f) => ({ name: f.name, buffer: await f.arrayBuffer() }))));
+        const { meshes, ...state } = await engine.rejoinOpen(data);
+        const name = files ? commonName(files.map((f) => f.name)) : (get().fileName ?? 'Model').replace(/ \(.*\)$/, '');
+        set({
+          ...paletteFrom(state.palette, get()),
+          rejoin: { name, pieces: state.pieces.map((p, i) => ({ ...p, mesh: meshes[i] })), joints: state.joints, reach: 0.4, spread: 0.25, selected: null, picking: null },
+        });
+      });
+    },
+    editRejoin: async (edit) => {
+      await run(edit.kind === 'reject' || edit.kind === 'restart' ? 'Working out how the pieces fit' : 'Updating', async () => {
+        showRejoin(await engine.rejoinEdit(edit));
+      });
+    },
+    setRejoin: (patch) => set((s) => (s.rejoin ? { rejoin: { ...s.rejoin, ...patch } } : {})),
+    pickRejoinFace: (piece, point) => {
+      const r = get().rejoin;
+      if (!r?.picking) return;
+      const first = r.picking[0];
+      if (!first || first.piece === piece) { get().setRejoin({ picking: [{ piece, point }] }); return; }
+      get().setRejoin({ picking: null });
+      void get().editRejoin({ kind: 'mate', a: first.piece, pa: first.point, b: piece, pb: point });
+    },
+    colorPieces: async () => {
+      await run('Coloring', async () => {
+        const { rejoin, printer } = get();
+        if (!rejoin) return;
+        let slot = 0, last: RejoinState | null = null;
+        const slots = Math.min(printer.maxColors, get().palette.length);
+        for (let i = 0; i < rejoin.pieces.length; i++) {
+          if (!rejoin.pieces[i].painted && rejoin.pieces[i].include) last = await engine.rejoinEdit({ kind: 'slot', piece: i, slot: slot++ % slots });
+        }
+        if (last) { set((s) => ({ slotCount: Math.max(s.slotCount, Math.min(slot, slots)) })); showRejoin(last); }
+      });
+    },
+    finishRejoin: async () => {
+      const r = get().rejoin;
+      if (!r) return;
+      await run('Fusing the pieces', async () => {
+        const { palette, slotCount } = get();
+        const { base, report } = await engine.rejoinMerge(`${r.name} (rejoined)`, r.reach, palette.slice(0, slotCount));
+        setBase(base);
+        set({ rejoinReport: report });
+      });
+    },
+    closeRejoin: () => { set({ rejoin: null }); void engine.rejoinClose(); },
+    turnModel: async (axis) => {
+      if (!get().base) return;
+      const report = get().rejoinReport;
+      await run('Turning', async () => { setBase(await engine.turn(axis)); set({ rejoinReport: report }); });
     },
     pickItem: async (index) => {
       await run('Loading that object', async () => setBase(await engine.pickItem(index)));
