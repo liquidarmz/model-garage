@@ -19,6 +19,8 @@ export interface RefineOptions {
   maxPasses?: number;
   /** Stop splitting when a triangle covers fewer picture pixels across than this. */
   minPixels?: number;
+  /** Only look at triangles marked 1; the rest keep their color. */
+  only?: Uint8Array;
 }
 
 export interface RefineResult {
@@ -48,7 +50,8 @@ export function refineAndPaint(
   const startTris = idx.length / 3;
   const minPx = o.minPixels ?? 1.2;
   const min2 = o.minEdge * o.minEdge;
-  let cand = new Uint8Array(startTris).fill(1);
+  let cand = o.only ? o.only.slice() : new Uint8Array(startTris).fill(1);
+  let live = cand.slice();
   const A = [0, 0, 0], B = [0, 0, 0], C = [0, 0, 0];
   const load = (t: number) => {
     for (let k = 0; k < 3; k++) { A[k] = pos[idx[t * 3] * 3 + k]; B[k] = pos[idx[t * 3 + 1] * 3 + k]; C[k] = pos[idx[t * 3 + 2] * 3 + k]; }
@@ -106,9 +109,11 @@ export function refineAndPaint(
       }
       return m;
     };
-    const nIdx: number[] = [], nCol: number[] = [], nCand: number[] = [];
-    const add = (a: number, b: number, c: number, color: number, isCand: number) => { nIdx.push(a, b, c); nCol.push(color); nCand.push(isCand); };
+    const nIdx: number[] = [], nCol: number[] = [], nCand: number[] = [], nLive: number[] = [];
+    let from = 0;
+    const add = (a: number, b: number, c: number, color: number, isCand: number) => { nIdx.push(a, b, c); nCol.push(color); nCand.push(isCand & live[from]); nLive.push(live[from]); };
     for (let t = 0; t < nTri; t++) {
+      from = t;
       const v = [idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]];
       const cut = [0, 1, 2].map((e) => mark.has(key(v[e], v[(e + 1) % 3])));
       const n = cut.filter(Boolean).length;
@@ -129,7 +134,7 @@ export function refineAndPaint(
       const mbc = mid(b, c);
       add(mab, b, mbc, color, 1); add(a, mab, mbc, color, 1); add(a, mbc, c, color, 1);
     }
-    idx = nIdx; col = nCol; cand = Uint8Array.from(nCand);
+    idx = nIdx; col = nCol; cand = Uint8Array.from(nCand); live = Uint8Array.from(nLive);
   }
 
   // Final colors from the picture.
@@ -137,6 +142,7 @@ export function refineAndPaint(
   const out = Uint8Array.from(col);
   const painted = new Uint8Array(nTri);
   for (let t = 0; t < nTri; t++) {
+    if (!live[t]) continue;
     load(t);
     if (!proj.sees(mw, A, B, C)) continue;
     // Majority of four samples (centroid first, so it wins ties).

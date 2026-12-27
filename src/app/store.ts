@@ -1,11 +1,10 @@
 import { create } from 'zustand';
-import { type TriMesh, type MeshHealth, type Vec3, translateMesh } from '../core/mesh';
+import { type TriMesh, type MeshHealth, type Vec3, translateMesh, flipWinding } from '../core/mesh';
 import { type PrinterProfile, DEFAULT_PRINTER, PRINTERS, fitsPrinterAnyOrientation, plateOrigin } from '../core/printers';
 import type { SplitPlan } from '../core/smartcut';
 import { type CutSpec, type CutFace, newId, shiftCut, tiltCut } from '../core/pipeline';
 import { type ConnectorSettings, DEFAULT_CONNECTOR } from '../core/connectors';
 import { PaintTarget, DEFAULT_PALETTE } from '../core/paint';
-import { export3mf } from '../core/export3mf';
 import type { BaseData, Bounds, PartData } from '../core/engine';
 import { createEngine } from './engineClient';
 import * as THREE from 'three';
@@ -13,6 +12,9 @@ import { viewRegistry } from './viewRegistry';
 import { type RGB, type RGBImage, projectPicture, makeProjector, kmeansColors, nearest, hexToRgb, rgbToHex } from '../core/imagePaint';
 import { saveFile } from './saveFile';
 import { refineAndPaint } from '../core/refine';
+import { PaintMemory, isBlank, skinOnly, type PaintSource } from '../core/paintTransfer';
+import { type Snapshot, HISTORY_LIMIT, takeSnapshot } from './history';
+import { askForChop } from './chopPlan';
 
 /** Most extra triangles a picture may add across the model. */
 const DETAIL_BUDGET = 1_500_000;
@@ -103,6 +105,20 @@ interface State {
   showPlan: boolean;
   planning: boolean;
 
+  /** Steps that can be undone and redone, newest last. */
+  past: Snapshot[];
+  future: Snapshot[];
+  /** What the user told Claude about cutting this model. */
+  chopNote: string;
+  chopPlanning: boolean;
+
+  undo(): Promise<void>;
+  redo(): Promise<void>;
+  saveProject(): Promise<void>;
+  setChopNote(note: string): void;
+  planChop(): Promise<void>;
+  cancelChop(): void;
+  setCutAcross(id: string, across: boolean): void;
   setMode(m: Mode): void;
   setStep(s: Step): void;
   setPrinter(id: string): void;
@@ -123,7 +139,8 @@ interface State {
   setExplode(v: number): void;
   setPaint(patch: Partial<Pick<State, 'activeSlot' | 'paintTool' | 'brushRadius' | 'smartAngle' | 'slotCount'>>): void;
   setPaletteColor(i: number, c: string): void;
-  paintAt(partId: string, tri: number, point: Vec3): void;
+  /** `stroke` marks points after the first of one brush stroke. */
+  paintAt(partId: string, tri: number, point: Vec3, stroke?: boolean): void;
   fillPartsByIndex(): void;
   selectPart(id: string | null): void;
   scaleModel(factor: number): Promise<void>;
@@ -209,6 +226,18 @@ export type { CutFace };
 
 let rebuildToken = 0;
 let planAbort: AbortController | null = null;
+let chopAbort: AbortController | null = null;
+/** True while a seam slider moves, so one drag is one undo step. */
+let dragging = false;
+
+function claudeProblem(e: unknown, instead: string): string {
+  const code = (e as { code?: string })?.code;
+  if (code === 'not_granted') return `Claude was not allowed to look. ${instead}.`;
+  if (code === 'rate_limited') return `Claude is busy right now. Try again in a minute. ${instead}.`;
+  if (code === 'invalid_json') return "Claude's answer could not be read. Try again.";
+  if (code) return `Claude could not make a plan (${code}). Try again. ${instead}.`;
+  return e instanceof Error ? e.message : String(e);
+}
 
 export const useStore = create<State>((set, get) => {
   engine.onProgress = (label) => { if (get().busy) set({ busy: label }); };
@@ -226,15 +255,86 @@ export const useStore = create<State>((set, get) => {
     }
   };
 
-  /** Rebuild parts from base + cuts (connectors only when requested). */
-  const rebuild = async (withConnectors: boolean) => {
+  /** Cuts the current parts were built with (the list can change before a rebuild). */
+  let builtCuts: CutSpec[] = [];
+
+  /** Paint on the model's own surface right now. */
+  const currentPaint = (): PaintSource[] => get().parts.filter((p) => p.kind === 'part')
+    .map((p) => skinOnly({ mesh: p.mesh, colors: p.paint.colors }, builtCuts.map((c) => c.plane)));
+
+  /** Put paint back onto freshly built parts. */
+  const repaint = async (parts: PartView[], sources: PaintSource[]): Promise<PartView[]> => {
+    if (!sources.length || isBlank(sources)) return parts;
+    set((s) => ({ busy: s.busy ? 'Putting your paint back' : null }));
+    await yieldFrame();
+    const memory = new PaintMemory(sources);
+    return parts.map((p) => {
+      if (p.kind !== 'part') return p;
+      const r = memory.repaint(p.mesh);
+      return { ...p, mesh: r.mesh, paint: new PaintTarget(r.mesh, r.colors), sourceMesh: r.mesh === p.mesh ? undefined : p.mesh };
+    });
+  };
+
+  /** Rebuild parts from base + cuts (connectors only when requested), keeping paint. */
+  const rebuild = async (withConnectors: boolean, sources = currentPaint()) => {
     const { base, cuts, connector, printer } = get();
     if (!base) return;
     const token = ++rebuildToken;
     const res = await engine.build(cuts, withConnectors ? connector : null);
     if (token !== rebuildToken) return;
-    const parts = res.parts.map((p) => makePartView(p, printer));
+    const parts = await repaint(res.parts.map((p) => makePartView(p, printer)), sources);
+    if (token !== rebuildToken) return;
+    builtCuts = cuts;
     set({ parts, warnings: res.warnings, connectorsApplied: withConnectors, placed: [] });
+  };
+
+  /** Remember the current state so the next change can be undone. */
+  const checkpoint = () => {
+    const s = get();
+    if (!s.base) return;
+    set({ past: [...s.past, takeSnapshot(s, builtCuts)].slice(-HISTORY_LIMIT), future: [] });
+  };
+
+  const restore = async (snap: Snapshot) => {
+    const s = get();
+    const { palette, slotCount, selectedPlanId, cuts, connector, connectorsApplied, warnings } = snap;
+    let parts = snap.parts.map(({ view, colors }) => { view.paint.colors.set(colors); return { ...view, version: view.version + 1 }; });
+    const live = new Set(s.parts.map((p) => p.id));
+    if (parts.length !== s.parts.length || parts.some((p) => !live.has(p.id))) {
+      // The geometry changed since: have the engine rebuild it, then put the saved views back.
+      const res = await engine.build(snap.builtCuts, connectorsApplied ? connector : null);
+      const same = res.parts.length === parts.length && res.parts.every((p, i) => p.mesh.indices.length === (parts[i].sourceMesh ?? parts[i].mesh).indices.length);
+      parts = same ? parts.map((p, i) => ({ ...p, id: res.parts[i].id }))
+        : await repaint(res.parts.map((p) => makePartView(p, s.printer)), parts.map((p) => ({ mesh: p.mesh, colors: p.paint.colors })));
+    }
+    builtCuts = snap.builtCuts;
+    dragging = false;
+    set({
+      parts: parts.map((p) => ({ ...p, fits: fitsPrinterAnyOrientation(p.size, get().printer) })),
+      palette, slotCount, selectedPlanId, cuts, connector, connectorsApplied, warnings, selectedCutId: null, placed: [],
+    });
+    if (get().step === 'print') await get().layout();
+  };
+
+  /** Resize or mirror the model, carrying cuts and paint along. */
+  const reshape = async (base: Promise<BaseData>, point: (p: Vec3) => Vec3) => {
+    const s = get();
+    const flips = point([1, 0, 0])[0] * point([0, 1, 0])[1] * point([0, 0, 1])[2] < 0;
+    const sources = currentPaint().map((src) => {
+      const positions = new Float32Array(src.mesh.positions.length);
+      for (let i = 0; i < positions.length; i += 3) positions.set(point([src.mesh.positions[i], src.mesh.positions[i + 1], src.mesh.positions[i + 2]]), i);
+      const mesh = { positions, indices: src.mesh.indices };
+      return { mesh: flips ? flipWinding(mesh) : mesh, colors: src.colors };
+    });
+    const cuts = s.cuts.map((c) => {
+      const anchor = point(c.anchor), k = Math.abs(point([1, 0, 0])[0]);
+      const normal = point(c.plane.normal).map((v) => v / k) as Vec3;
+      return { ...c, anchor, plane: { normal, offset: normal[0] * anchor[0] + normal[1] * anchor[1] + normal[2] * anchor[2] }, seam: c.seam && c.seam * k };
+    });
+    const had = s.connectorsApplied;
+    setBase(await base);
+    set({ cuts });
+    await rebuild(had, sources);
   };
 
   const setBase = (d: BaseData) => {
@@ -242,8 +342,11 @@ export const useStore = create<State>((set, get) => {
       base: { bounds: d.bounds }, fileName: d.fileName, health: d.health, repairs: d.repairs, items: d.items, item: d.item,
       plans: [], selectedPlanId: null, cuts: [], selectedCutId: null, connectorsApplied: false,
       parts: [makePartView(d.part, get().printer)],
-      warnings: [], placed: [], selectedPartId: null, explode: 0,
+      warnings: [], placed: [], selectedPartId: null, explode: 0, past: [], future: [],
     });
+    builtCuts = [];
+    dragging = false;
+    chopAbort?.abort();
   };
 
   return {
@@ -287,13 +390,87 @@ export const useStore = create<State>((set, get) => {
     planPreview: null,
     showPlan: true,
     planning: false,
+    past: [],
+    future: [],
+    chopNote: '',
+    chopPlanning: false,
+
+    undo: async () => {
+      const s = get();
+      const snap = s.past.at(-1);
+      if (!snap || s.busy) return;
+      set({ past: s.past.slice(0, -1), future: [...s.future, takeSnapshot(s, builtCuts)] });
+      await run('Undoing', () => restore(snap));
+    },
+    redo: async () => {
+      const s = get();
+      const snap = s.future.at(-1);
+      if (!snap || s.busy) return;
+      set({ future: s.future.slice(0, -1), past: [...s.past, takeSnapshot(s, builtCuts)] });
+      await run('Redoing', () => restore(snap));
+    },
+    saveProject: async () => {
+      if (!get().base) return;
+      await run('Saving project', async () => {
+        const s = get();
+        const bytes = await engine.saveProject({
+          fileName: s.fileName ?? 'Model', repairs: s.repairs, printer: s.printer.id, cuts: s.cuts, connector: s.connector,
+          connectorsApplied: s.connectorsApplied, palette: s.palette, slotCount: s.slotCount,
+        }, currentPaint());
+        const stem = (s.fileName ?? 'model').replace(/\.[^.]+$/, '').replace(/[^\w-]+/g, '_');
+        const saved = await saveFile(`${stem}.garage`, bytes);
+        set({ notice: `Saved ${saved}. Drop it here to pick up where you left off.` });
+      });
+    },
+    setChopNote: (chopNote) => set({ chopNote }),
+    cancelChop: () => { chopAbort?.abort(); chopAbort = null; set({ chopPlanning: false }); },
+    planChop: async () => {
+      const s = get();
+      if (!s.base || s.chopPlanning || s.busy) return;
+      const ctl = new AbortController();
+      chopAbort = ctl;
+      const forModel = s.base;
+      const gone = () => ctl.signal.aborted || get().base !== forModel;
+      set({ chopPlanning: true, error: null, notice: null });
+      try {
+        const sample = await getSampler();
+        if (!sample) throw new Error('Claude is not available on this page. Use one of the plans below instead.');
+        const { choices, mesh } = await engine.cutChoices();
+        if (gone()) return;
+        if (!choices.length) throw new Error('No good places to cut were found on this model.');
+        const before = s.plans.find((p) => p.preset.kind === 'claude');
+        const answer = await askForChop(sample, mesh, choices, {
+          printer: s.printer, note: s.chopNote, signal: ctl.signal, size: [0, 1, 2].map((k) => forModel.bounds.max[k] - forModel.bounds.min[k]) as Vec3,
+          previous: before?.cuts.map((c) => c.frees ?? 'extra cut').join(', '),
+        });
+        if (gone()) return;
+        const plan = await engine.finishPlan(answer.cuts, s.printer, {
+          kind: 'claude', name: "Claude's plan", tagline: answer.summary, neckMin: Infinity, maxParts: 24,
+          w: { neck: 0, hide: 0, short: 0, balance: 0, room: 0, flat: 0 },
+        });
+        if (gone()) return;
+        set({ plans: [plan, ...get().plans.filter((p) => p.preset.kind !== 'claude')] });
+        await get().selectPlan(plan.id);
+        if (get().explode < 0.2) set({ explode: 0.25 });
+      } catch (e) {
+        if (gone()) return;
+        set({ error: claudeProblem(e, 'Use one of the plans below instead') });
+      } finally {
+        if (chopAbort === ctl) { chopAbort = null; set({ chopPlanning: false }); }
+      }
+    },
+    setCutAcross: (id, across) => {
+      checkpoint();
+      set((s) => ({ cuts: s.cuts.map((c) => (c.id === id ? { ...c, across } : c)), selectedPlanId: null }));
+      void get().commitCuts();
+    },
 
     setMode: (mode) => set({ mode }),
     setStep: (step) => {
       const s = get();
       if (step !== 'drop' && !s.base) return;
       set({ step });
-      if (step === 'chop' && s.base && !s.plans.length && !s.busy) void get().suggest();
+      if (step === 'chop' && s.base && !s.plans.length && !s.cuts.length && isBlank(s.parts.map((p) => ({ mesh: p.mesh, colors: p.paint.colors }))) && !s.busy) void get().suggest();
       if (step === 'connect' && s.explode < 0.2) set({ explode: 0.35 });
       if (step === 'print') void get().layout();
     },
@@ -306,13 +483,24 @@ export const useStore = create<State>((set, get) => {
         plans: [],
         placed: [],
       }));
-      if (get().step === 'chop' && get().base) void get().suggest();
+      if (get().step === 'chop' && get().base && get().past.length === 0) void get().suggest();
     },
     loadFile: async (file) => {
+      let resumed = false;
       await run(`Reading ${file.name}`, async () => {
-        const buf = await file.arrayBuffer();
-        setBase(await engine.load(file.name, buf));
+        const { base, project } = await engine.open(file.name, await file.arrayBuffer());
+        setBase(base);
+        if (project) {
+          const { info, paint } = project;
+          set({
+            printer: PRINTERS.find((p) => p.id === info.printer) ?? get().printer, cuts: info.cuts, connector: info.connector,
+            palette: info.palette, slotCount: info.slotCount,
+          });
+          await rebuild(info.connectorsApplied, paint);
+          resumed = true;
+        }
       });
+      if (resumed) { set({ step: 'chop', notice: `Opened ${get().fileName}.` }); return; }
       // With several objects in the file, stay here so the user can pick one.
       if (get().base && get().items.length <= 1) get().setStep('chop');
     },
@@ -342,17 +530,21 @@ export const useStore = create<State>((set, get) => {
     selectPlan: async (id) => {
       const plan = get().plans.find((p) => p.id === id);
       if (!plan) return;
+      checkpoint();
       set({ selectedPlanId: id, cuts: plan.cuts, selectedCutId: null });
       await run('Previewing parts', () => rebuild(false));
     },
     selectCut: (id) => set({ selectedCutId: id }),
     moveCut: (id, offset) => {
+      if (!dragging) { checkpoint(); dragging = true; }
       set((s) => ({ cuts: s.cuts.map((c) => (c.id === id ? shiftCut(c, offset) : c)), selectedPlanId: null }));
     },
     tiltCutBy: (id, axis, degrees) => {
+      checkpoint();
       set((s) => ({ cuts: s.cuts.map((c) => (c.id === id ? tiltCut(c, axis, degrees) : c)), selectedPlanId: null }));
     },
     removeCut: (id) => {
+      checkpoint();
       set((s) => ({ cuts: s.cuts.filter((c) => c.id !== id), selectedCutId: null, selectedPlanId: null }));
       void get().commitCuts();
     },
@@ -362,11 +554,13 @@ export const useStore = create<State>((set, get) => {
       const plane = { normal, offset };
       const anchor = await engine.anchor(plane);
       if (!anchor) { set({ error: 'That plane does not cross the model.' }); return; }
-      const cut: CutSpec = { id: newId('cut'), plane, anchor, neck: 0, reasons: ['Your cut'] };
+      const cut: CutSpec = { id: newId('cut'), plane, anchor, neck: 0, across: true, reasons: ['Your cut'] };
+      checkpoint();
       set((s) => ({ cuts: [...s.cuts, cut], selectedCutId: cut.id, selectedPlanId: null }));
       void get().commitCuts();
     },
     commitCuts: async () => {
+      dragging = false;
       await run('Updating parts', () => rebuild(false));
     },
     setConnector: (patch) => set((s) => ({ connector: { ...s.connector, ...patch }, connectorsApplied: false })),
@@ -375,15 +569,17 @@ export const useStore = create<State>((set, get) => {
       connectorsApplied: false,
     })),
     applyConnectors: async () => {
+      checkpoint();
       await run('Adding connectors', () => rebuild(true));
     },
     setExplode: (explode) => set({ explode }),
     setPaint: (patch) => set(patch),
     setPaletteColor: (i, c) => set((s) => ({ palette: s.palette.map((p, k) => (k === i ? c : p)) })),
-    paintAt: (partId, tri, point) => {
+    paintAt: (partId, tri, point, stroke = false) => {
       const s = get();
       const part = s.parts.find((p) => p.id === partId);
       if (!part) return;
+      if (!stroke) checkpoint();
       let changed = 0;
       if (s.paintTool === 'part') { part.paint.fillAll(s.activeSlot); changed = 1; }
       else if (s.paintTool === 'brush') changed = part.paint.brush(point, s.brushRadius, s.activeSlot);
@@ -391,6 +587,7 @@ export const useStore = create<State>((set, get) => {
       if (changed) set({ parts: s.parts.map((p) => (p.id === partId ? { ...p, version: p.version + 1 } : p)), placed: [] });
     },
     fillPartsByIndex: () => {
+      checkpoint();
       const s = get();
       let i = 0;
       const parts = s.parts.map((p) => {
@@ -402,12 +599,12 @@ export const useStore = create<State>((set, get) => {
     selectPart: (id) => set({ selectedPartId: id }),
     scaleModel: async (factor) => {
       if (!get().base) return;
-      await run('Scaling', async () => setBase(await engine.scale(factor)));
-      if (get().step === 'chop') await get().suggest();
+      await run('Scaling', () => reshape(engine.scale(factor), (p) => p.map((v) => v * factor) as Vec3));
+      if (get().step === 'chop' && !get().cuts.length) await get().suggest();
     },
     mirrorModel: async (axis) => {
       if (!get().base) return;
-      await run('Mirroring', async () => setBase(await engine.mirror(axis)));
+      await run('Mirroring', () => reshape(engine.mirror(axis), (p) => p.map((v, k) => (k === axis ? -v : v)) as Vec3));
     },
     layout: async () => {
       const { parts, printer } = get();
@@ -439,7 +636,7 @@ export const useStore = create<State>((set, get) => {
           const [ox, oy] = plateOrigin(plate, plates, printer);
           placed = all.filter((p) => p.plate === plate).map((p) => ({ ...p, mesh: translateMesh(p.mesh, [-ox, -oy, 0]) }));
         }
-        const bytes = await export3mf(
+        const bytes = await engine.export3mf(
           placed.map((p) => ({ name: p.name, mesh: p.mesh, colors: p.colors })),
           palette.slice(0, slotCount),
         );
@@ -493,13 +690,7 @@ export const useStore = create<State>((set, get) => {
         set({ picturePlan: plan, planPreview: imageToDataUrl(planImage(seg, plan, hexToRgb)), showPlan: true });
       } catch (e) {
         if (ctl.signal.aborted) return;
-        const code = (e as { code?: string })?.code;
-        const msg = code === 'not_granted' ? 'Claude was not allowed to look at the picture. Use a quick plan instead.'
-          : code === 'rate_limited' ? 'Claude is busy right now. Try again in a minute, or use a quick plan.'
-          : code === 'invalid_json' ? 'Claude\'s answer could not be read. Try again.'
-          : code ? `Claude could not make a plan (${code}). Try again, or use a quick plan.`
-          : e instanceof Error ? e.message : String(e);
-        set({ error: msg });
+        set({ error: claudeProblem(e, 'Use a quick plan instead') });
       } finally {
         if (planAbort === ctl) { planAbort = null; set({ planning: false }); }
       }
@@ -548,6 +739,7 @@ export const useStore = create<State>((set, get) => {
             palette = s.palette.map((c, i) => found[i] ?? c);
           }
         }
+        checkpoint();
         const pal = palette.slice(0, slotCount).map(hexToRgb);
         const slotOf = (c: RGB) => nearest(c, pal);
         // Surfaces the picture can't see keep their look: move them to the closest new color.
@@ -583,6 +775,7 @@ export const useStore = create<State>((set, get) => {
       });
     },
     cleanupPaint: () => {
+      checkpoint();
       const parts = get().parts;
       let changed = 0;
       for (const p of parts) {

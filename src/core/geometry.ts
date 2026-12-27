@@ -145,15 +145,16 @@ export async function toSolid(input: TriMesh | TriMesh[], negatives: TriMesh[] =
     for (const c of cutters) c.delete();
     notes.add(`Applied ${cutters.length} cut-out part${cutters.length > 1 ? 's' : ''} from the project`);
   }
+  // Scans and exports often carry loose dust. Left in, every speck would count as a part.
   const parts = solid.decompose();
   if (parts.length > 1) {
-    // Drop specks that are almost certainly noise (dust-sized bits under 0.05 mm³).
-    const total = solid.volume();
-    const keep = parts.filter((p) => p.volume() > Math.min(0.05, total * 1e-4));
-    if (keep.length < parts.length) {
-      notes.add(`Removed ${parts.length - keep.length} loose speck${parts.length - keep.length > 1 ? 's' : ''}`);
+    const span = (m: Manifold) => { const b = m.boundingBox(); return Math.max(...b.max.map((v, k) => v - b.min[k])); };
+    const total = solid.volume(), limit = Math.max(1, span(solid) * 0.015);
+    const dust = parts.filter((p) => p.volume() < 0.05 || (span(p) < limit && p.volume() < total * 1e-4));
+    if (dust.length && dust.length < parts.length) {
+      notes.add(`Removed ${dust.length} loose speck${dust.length > 1 ? 's' : ''} (largest ${Math.max(...dust.map(span)).toFixed(1)} mm)`);
       const old = solid;
-      solid = wasm.Manifold.union(keep);
+      solid = wasm.Manifold.compose(parts.filter((p) => !dust.includes(p)));
       old.delete();
     }
   }
