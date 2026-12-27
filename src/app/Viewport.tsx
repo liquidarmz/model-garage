@@ -65,11 +65,11 @@ function PartMesh({ part, offset, tint, selected }: { part: PartView; offset: Ve
     return () => { if (viewRegistry.meshes.get(part.id) === m) viewRegistry.meshes.delete(part.id); };
   }, [part.id]);
 
-  const handle = (e: ThreeEvent<PointerEvent>) => {
+  const handle = (e: ThreeEvent<PointerEvent>, stroke = false) => {
     if (step !== 'paint' || e.faceIndex == null || !ref.current) return;
     e.stopPropagation();
     const local = ref.current.worldToLocal(e.point.clone());
-    paintAt(part.id, e.faceIndex, [local.x, local.y, local.z]);
+    paintAt(part.id, e.faceIndex, [local.x, local.y, local.z], stroke);
   };
   return (
     <mesh
@@ -88,7 +88,7 @@ function PartMesh({ part, offset, tint, selected }: { part: PartView; offset: Ve
         }
       }}
       onPointerMove={(e) => {
-        if (painting.current && useStore.getState().paintTool === 'brush' && e.buttons === 1) handle(e);
+        if (painting.current && useStore.getState().paintTool === 'brush' && e.buttons === 1) handle(e, true);
       }}
       onPointerUp={() => (painting.current = false)}
       onPointerLeave={() => (painting.current = false)}
@@ -127,9 +127,11 @@ function CutPlanes() {
         const m = new THREE.Matrix4().makeBasis(new THREE.Vector3(...u), new THREE.Vector3(...v), new THREE.Vector3(...n));
         const q = new THREE.Quaternion().setFromRotationMatrix(m);
         const isSel = c.id === selected;
+        // Show how far the cut reaches: a local cut only covers its own seam.
+        const r = c.across || !c.seam ? radius : Math.min(radius, c.seam / 4 + 6);
         return (
           <mesh key={c.id} position={c.anchor} quaternion={q} onPointerDown={(e) => { e.stopPropagation(); selectCut(c.id); }}>
-            <circleGeometry args={[radius, 64]} />
+            <circleGeometry args={[r, 64]} />
             <meshBasicMaterial color={isSel ? '#FF7A1A' : '#FFB566'} transparent opacity={isSel ? 0.45 : 0.22} side={THREE.DoubleSide} depthWrite={false} />
           </mesh>
         );

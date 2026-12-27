@@ -8,7 +8,7 @@ import { type RGB, type RGBImage, kmeansColors, nearest, hexToRgb, rgbToHex } fr
 import type { PaintPlan, Segmentation } from '../core/segment';
 
 type SampleJson = (input: string, opts?: { images?: Blob[]; signal?: AbortSignal; modelTier?: string; cache?: boolean }) => Promise<unknown>;
-interface SampleFn { json: SampleJson; limits(): Promise<{ images?: { maxCount: number } }> }
+export interface SampleFn { json: SampleJson; limits(): Promise<{ images?: { maxCount: number } }> }
 
 let samplerPromise: Promise<SampleFn | null> | null = null;
 
