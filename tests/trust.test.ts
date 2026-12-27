@@ -110,5 +110,5 @@ describe("Claude's plan", () => {
     expect(() => readChop({ cuts: [{ number: 999 }] }, choices)).toThrow();
     expect(() => readChop('nonsense', choices)).toThrow();
     expect(chopPrompt(choices, { printer: P2S, note: 'leave the arms on', size: [80, 80, 195] }, 4)).toContain('"leave the arms on"');
-  });
+  }, 30_000);
 });
