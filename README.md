@@ -142,6 +142,8 @@ Fused models, downloaded from the app for a P2S and sliced in Bambu Studio 2.9.2
 
 | Model | Pieces | Size | App's estimate | Sliced |
 | --- | --- | --- | --- | --- |
+| Biggie | 6 | 62% | 45 h | 43.1 h, 954 g |
+| Weezy | 6 | 58% | 40.5 h | 38.4 h, 727 g |
 | ODB | 6 | 59% | 52.8 h | 51.1 h, 953 g |
 | Road Runner | 15 | 72% | 52 h | 49.5 h, 933 g |
 | Majora's Mask | 4 | 67% | 58.3 h | 55.4 h, 870 g |

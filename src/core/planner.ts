@@ -217,7 +217,7 @@ export class Planner {
     this.progress(`Fitting it on the ${printer.name}`);
     // A figure belongs on its feet: only turn it when that saves a lot or makes it a good deal bigger.
     const best = this.arrange(printer, set, 'whole') ?? this.shrink(printer, set), stand = this.standing(printer, set);
-    const plan = stand && best && stand.scale >= best.scale * 0.8 && score(stand, 'balanced') < Math.max(score(best, 'balanced') * 1.3, score(best, 'balanced') + 4) ? stand : best ?? stand;
+    const plan = stand && best && stand.scale >= best.scale * 0.72 && score(stand, 'balanced') < Math.max(score(best, 'balanced') * 1.3, score(best, 'balanced') + 4) ? stand : best ?? stand;
     if (plan && loose && this.beside) {
       const all = this.fitColors(this.beside, printer);
       const poses = all.parts.map((p, i): Pose => {
