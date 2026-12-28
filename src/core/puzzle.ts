@@ -40,6 +40,9 @@ export interface Mate {
   ball?: boolean;
 }
 
+/** Runs pairs elsewhere, several at a time, and reports each one's mates. */
+export type PuzzleCrew = (pieces: PuzzlePiece[], pairs: [number, number][], found: (pair: number, mates: Mate[]) => void) => Promise<void>;
+
 export interface PuzzleResult {
   /** Where each piece goes, or null when it belongs nowhere. */
   places: (Mat4 | null)[];
@@ -107,23 +110,52 @@ export class PuzzleSolver {
   constructor(wasm: ManifoldToplevel, pieces: PuzzlePiece[]) {
     this.wasm = wasm;
     this.pieces = pieces;
-    this.pts = pieces.map((p) => sample(p.mesh, 7000));
-    this.balls = pieces.map((p) => { const s = spread(p.mesh, 0); return findBalls(s.p, s.n, s.count, s.each); });
+    this.pts = [];
+    this.balls = [];
+  }
+
+  /** Sample a piece the first time it is needed. */
+  private ready(i: number, balls = false) {
+    this.pts[i] ??= sample(this.pieces[i].mesh, 7000);
+    if (balls && !this.balls[i]) { const s = spread(this.pieces[i].mesh, 0); this.balls[i] = findBalls(s.p, s.n, s.count, s.each); }
+  }
+
+  /** Pairs worth trying, the ones with the most surface first. */
+  private pairs(): [number, number][] {
+    this.pieces.forEach((_, i) => this.ready(i));
+    const size = (i: number) => this.pts[i].each * this.pts[i].count, biggest = Math.max(...this.pieces.map((_, i) => size(i))), list: [number, number][] = [];
+    for (let a = 0; a < this.pieces.length; a++) for (let b = a + 1; b < this.pieces.length; b++) {
+      // Loose pins and magnets come in sets; they join the big pieces, never each other.
+      if (Math.max(size(a), size(b)) < biggest * 0.1 && this.twins(a, b)) continue;
+      list.push([a, b]);
+    }
+    return list.sort((x, y) => size(y[0]) * size(y[1]) - size(x[0]) * size(x[1]));
+  }
+
+  /** Try all pairs ahead of time, shared out over helpers when there are any. */
+  async prepare(crew: PuzzleCrew | null): Promise<void> {
+    if (this.mates || !crew) return;
+    const list = this.pairs(), found: Mate[][] = [];
+    let done = 0;
+    try {
+      await crew(this.pieces, list, (k, mates) => {
+        found[k] = mates;
+        this.progress(`Trying the pieces against each other (${Math.round((++done / list.length) * 100)}%)`);
+      });
+      this.mates = found.flat();
+    } catch {
+      // Helpers could not start here: solve() does the work itself.
+    }
   }
 
   /** Best arrangement, leaving out joints the person turned down and keeping the ones they made. */
   solve(not: Mate[] = [], fixed: Mate[] = []): PuzzleResult {
-    const n = this.pieces.length;
     if (!this.mates) {
-      this.mates = [];
-      const size = (i: number) => this.pts[i].each * this.pts[i].count, biggest = Math.max(...this.pieces.map((_, i) => size(i)));
-      for (let a = 0, k = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
-        this.progress(`Trying the pieces against each other (${Math.round((++k / (n * (n - 1))) * 200)}%)`);
-        // Loose pins and magnets come in sets; they join the big pieces, never each other.
-        if (Math.max(size(a), size(b)) < biggest * 0.1 && this.twins(a, b)) continue;
-
-        this.mates.push(...this.pair(a, b));
-      }
+      const list = this.pairs();
+      this.mates = list.flatMap(([a, b], k) => {
+        this.progress(`Trying the pieces against each other (${Math.round((k / list.length) * 100)}%)`);
+        return this.pair(a, b);
+      });
     }
     this.progress('Finding the arrangement that fits best');
     const gone = (m: Mate) => not.some((o) => o.a === m.a && o.b === m.b && near(o.matrix, m.matrix, this.pts[m.b]));
@@ -138,6 +170,8 @@ export class PuzzleSolver {
 
   /** Ways to mate two pieces, best first. */
   pair(a: number, b: number): Mate[] {
+    this.ready(a, true);
+    this.ready(b, true);
     const A = this.pieces[a], B = this.pieces[b], tries: Mat4[] = [];
     const together = A.group !== undefined && A.group === B.group;
     if (together || (A.item !== undefined && A.item === B.item)) {

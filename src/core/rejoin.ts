@@ -5,7 +5,7 @@ import { type FlatFace, type Fit, FaceFinder, combineFaces, fitFaces } from './f
 import type { ModelItem } from './loaders';
 import { fillPockets } from './pockets';
 import { IDENTITY, type Mat4, invRigid, mapPoint, moveBy, mulMat, turnAbout } from './mat';
-import { type Mate, type PlaceHints, PuzzleSolver } from './puzzle';
+import { type Mate, type PlaceHints, type PuzzleCrew, PuzzleSolver } from './puzzle';
 import { type TriMesh, type Vec3, computeBounds, pickTriangles, shellTriangles, splitShells, transformMesh, triAdjacency, triangleNormalsAndAreas } from './mesh';
 import { FILLER, type FlatSeam, fillContact, fillFlatSeam, findContact, flatSeam, plugSlot, sharedRegion } from './seam';
 
@@ -142,6 +142,8 @@ export class RejoinSession {
   /** Curved gaps up to this wide are closed, mm. */
   private reach = 0.4;
   moved = false;
+  /** Helpers that try pieces against each other side by side. */
+  crew: PuzzleCrew | null = null;
   progress: (label: string) => void = () => {};
 
   constructor(wasm: ManifoldToplevel) {
@@ -182,7 +184,9 @@ export class RejoinSession {
     }
     if (this.pieces.length < 2) throw new Error('There is only one piece here, so there is nothing to rejoin.');
     if (this.pieces.length > 60) throw new Error(`This has ${this.pieces.length} pieces. Rejoin handles up to 60 at a time.`);
-    this.solveAll();
+    this.begin();
+    if (this.scattered()) await this.solve().prepare(this.crew);
+    this.finish();
   }
 
   /** Parts of one object belong together only where they touch: a pair of hands laid side by side is two pieces. */
@@ -289,6 +293,16 @@ export class RejoinSession {
   // ---------- working out how the pieces fit ----------
 
   private solveAll() {
+    this.begin();
+    this.finish();
+  }
+
+  /** Several groups left that the straight cuts could not place. */
+  private scattered() {
+    return this.clusters().length > 1 && this.pieces.length <= PUZZLE_MAX;
+  }
+
+  private begin() {
     this.progress('Checking how the pieces fit together');
     this.spreadOut();
     for (const p of this.pieces) p.matrix = p.home;
@@ -298,7 +312,10 @@ export class RejoinSession {
     for (const m of this.matches) this.apply(m);
     if (this.matches.length) this.findJoints();
     if (this.clusters().length > 1) this.matchFaces();
-    if (this.clusters().length > 1 && this.pieces.length <= PUZZLE_MAX) this.puzzle();
+  }
+
+  private finish() {
+    if (this.scattered()) this.puzzle();
     // Small pieces that belong nowhere are almost always loose connector pins.
     const biggest = Math.max(...this.pieces.map((p) => p.volume));
     const main = this.mainCluster();
@@ -327,17 +344,21 @@ export class RejoinSession {
     }
   }
 
-  /** Pegs, sockets, ball joints and curved seams: try the pieces against each other like a puzzle. */
-  private puzzle() {
+  private solve(): PuzzleSolver {
     this.solver ??= new PuzzleSolver(this.wasm, this.pieces.map((p, i) => {
       return { mesh: fromSolid(this.light(i)), faces: p.faces, hints: p.hints, group: p.group, item: p.item };
     }));
     this.solver.progress = this.progress;
+    return this.solver;
+  }
+
+  /** Pegs, sockets, ball joints and curved seams: try the pieces against each other like a puzzle. */
+  private puzzle() {
     const hand = this.matches.filter((m) => m.hand);
     const fixed = hand.map((m): Mate => (m.a < m.b
       ? { a: m.a, b: m.b, matrix: m.fits[m.pick].matrix, contact: 1, hint: 1 }
       : { a: m.b, b: m.a, matrix: invRigid(m.fits[m.pick].matrix), contact: 1, hint: 1 }));
-    const { places, mates } = this.solver.solve(this.refused, fixed);
+    const { places, mates } = this.solve().solve(this.refused, fixed);
     const size = (ids: number[]) => ids.reduce((sum, i) => sum + this.pieces[i].volume, 0);
     const placed = places.flatMap((p, i) => (p ? [i] : [])), before = [...this.mainCluster()];
     // Straight cuts that already hold more of the model together win.

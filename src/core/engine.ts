@@ -2,6 +2,7 @@ import type { Manifold } from 'manifold-3d';
 import { toSolid, fromSolid, solidBounds, getKernel, simplified, type Plane } from './geometry';
 import { loadModelItems, type ModelItem } from './loaders';
 import { type TriMesh, type MeshHealth, analyzeMesh, shellTriangles, type Vec3 } from './mesh';
+import { puzzleCrew } from './puzzleCrew';
 import { RejoinSession, bestBottom, type MergeReport, type RejoinEdit, type RejoinState } from './rejoin';
 import type { PrinterProfile } from './printers';
 import { type SplitPlan, type PlanPreset, type Candidate, suggestPlans, shortlist, completePlan } from './smartcut';
@@ -126,6 +127,7 @@ export class GeometryEngine {
       mergePalettes(items);
     }
     const session = new RejoinSession(await getKernel());
+    session.crew = puzzleCrew;
     session.progress = (l) => this.progress(l);
     try {
       await session.open(items);

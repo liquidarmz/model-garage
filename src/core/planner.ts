@@ -8,6 +8,7 @@ import { type Part, type Pose, bestFit, colorBorder, findPoses, footprint, measu
 import { type PlateEstimate, type PrintSettings, STANDARD, estimatePlate } from './estimate';
 import { type Rot, UPRIGHT, mulRot, spin, turnPositions } from './layers';
 import { type ProjectObject, writeProject } from './project3mf';
+import { puzzleCrew } from './puzzleCrew';
 import { RejoinSession, bestBottom } from './rejoin';
 import { rotationBetween } from './orient';
 import { buildParts } from './pipeline';
@@ -138,6 +139,7 @@ export class Planner {
     if (looksLikeKit(parts)) return { state: 'kit', note: 'Several pieces are identical, so this looks like a kit. The pieces stay separate.', seams: 0 };
     if (parts.length > 24) return { state: 'none', note: 'Too many separate pieces to be one split model.', seams: 0 };
     const session = new RejoinSession(wasm);
+    session.crew = puzzleCrew;
     session.progress = this.progress;
     try {
       this.progress('Looking for matching cut faces');
