@@ -333,7 +333,7 @@ export class PuzzleSolver {
       const reach = pass < 4 ? near * 2 : near;
       const M = Array.from({ length: 6 }, () => new Array(7).fill(0)), c = mapPoint(m, B.min.map((v, k) => (v + B.max[k]) / 2) as Vec3);
       let used = 0;
-      for (let s = 0; s < B.count; s += pass < 4 ? 5 : 2) {
+      for (let s = 0; s < B.count; s += pass < 4 ? 9 : 4) {
         const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
         if ([0, 1, 2].some((k) => q[k] < A.min[k] - reach || q[k] > A.max[k] + reach)) continue;
         const h = A.zones.at(q[0], q[1], q[2]) ? null : A.tree.closest(q[0], q[1], q[2], reach);

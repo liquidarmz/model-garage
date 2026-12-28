@@ -31,6 +31,8 @@ interface Piece {
   /** Where it starts out, before any matching. */
   home: Mat4;
   solid: Manifold;
+  /** Smoothed copy for quick checks, made when needed. */
+  light?: Manifold;
   mesh: TriMesh;
   volume: number;
   notes: string[];
@@ -189,7 +191,7 @@ export class RejoinSession {
   }
 
   dispose() {
-    for (const p of this.pieces) p.solid.delete();
+    for (const p of this.pieces) { p.solid.delete(); p.light?.delete(); }
     this.pieces = [];
     this.joints = [];
     this.matches = [];
@@ -293,12 +295,13 @@ export class RejoinSession {
   /** Straight cuts first: big flat faces with the same outline, even with some height lost between them. */
   private matchFaces() {
     this.progress('Matching cut faces');
+    let misses = 0;
     for (const m of this.candidates()) {
       const label = this.clusterOf();
       if (label[m.a] === label[m.b]) continue;
       if (this.matches.some((x) => x.fa && (x.fa === m.fa || x.fb === m.fb || x.fa === m.fb || x.fb === m.fa))) continue;
       // Skip turns that would push one part through another.
-      if (!this.seat(m, label)) continue;
+      if (!this.seat(m, label)) { if (++misses > 40) break; continue; }
       this.apply(m);
       this.matches.push(m);
       this.findJoints();
@@ -307,10 +310,8 @@ export class RejoinSession {
 
   /** Pegs, sockets, ball joints and curved seams: try the pieces against each other like a puzzle. */
   private puzzle() {
-    this.solver ??= new PuzzleSolver(this.wasm, this.pieces.map((p) => {
-      const light = simplified(p.solid, 0.03), mesh = fromSolid(light);
-      light.delete();
-      return { mesh, faces: p.faces, hints: p.hints, group: p.group, item: p.item };
+    this.solver ??= new PuzzleSolver(this.wasm, this.pieces.map((p, i) => {
+      return { mesh: fromSolid(this.light(i)), faces: p.faces, hints: p.hints, group: p.group, item: p.item };
     }));
     this.solver.progress = this.progress;
     const hand = this.matches.filter((m) => m.hand);
@@ -472,9 +473,15 @@ export class RejoinSession {
     return false;
   }
 
+  /** The piece with fine detail smoothed away: enough to see whether two pieces run into each other. */
+  private light(i: number): Manifold {
+    const p = this.pieces[i];
+    return (p.light ??= simplified(p.solid, 0.03));
+  }
+
   private collides(m: Match, pick: number, label: number[]): boolean {
     const move = mulMat(mulMat(this.pieces[m.a].matrix, m.fits[pick].matrix), invRigid(this.pieces[m.b].matrix));
-    const place = (i: number, extra?: Mat4) => this.pieces[i].solid.transform((extra ? mulMat(extra, this.pieces[i].matrix) : this.pieces[i].matrix) as never);
+    const place = (i: number, extra?: Mat4) => this.light(i).transform((extra ? mulMat(extra, this.pieces[i].matrix) : this.pieces[i].matrix) as never);
     for (let b = 0; b < this.pieces.length; b++) {
       if (label[b] !== label[m.b]) continue;
       const sb = place(b, move);

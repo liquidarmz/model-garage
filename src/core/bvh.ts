@@ -129,9 +129,9 @@ export class TriTree {
 
   /** Inside test by majority vote over three axes, so a few holes don't flip the answer. */
   inside(pt: Vec3): boolean {
-    let votes = 0;
-    for (let k = 0; k < 3; k++) votes += this.crossings(pt, k).filter((h) => h > pt[k]).length & 1;
-    return votes >= 2;
+    const odd = (k: number) => { let n = 0; for (const h of this.crossings(pt, k)) if (h > pt[k]) n++; return n & 1; };
+    const x = odd(0), y = odd(1);
+    return (x === y ? x : odd(2)) === 1;
   }
 }
 
