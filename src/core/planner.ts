@@ -385,7 +385,7 @@ export class Planner {
       const tight = bestFit(p.hull, m.rot, space.map((v) => v / (k * grow)) as Vec3);
       const list = still ? [0] : [...new Set([tight.yaw, tight.yaw + 90, ...TURNS])];
       const turns = list.map((y) => footprint(p, m, m.rot, y, k, grow));
-      items.push({ turns, colors: this.mask(m) });
+      items.push({ turns, colors: this.mask(m), supports: m.support.overhang > 15 });
       yaws.push(list);
     }
     return { items, yaws };

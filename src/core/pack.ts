@@ -5,12 +5,16 @@ export interface Footprint { nx: number; ny: number; cells: Uint8Array }
 
 /** Grid used for packing, mm. */
 export const CELL = 2;
-/** Clear space kept between parts (room for brims and supports), in cells. */
+/** Clear space kept between parts (room for brims), in cells. */
 const GAP = 2;
+/** The same when parts need supports: tree supports lean out past the part, and two of them must not meet. */
+const SUPPORT_GAP = 4;
 
 export interface PackItem {
   /** Footprints to try, best first (the same part turned on the plate). */
   turns: Footprint[];
+  /** Needs supports. */
+  supports?: boolean;
   colors: number;
 }
 
@@ -65,7 +69,7 @@ function hits(p: Plate, list: Int32Array, dx: number, dy: number): boolean {
 interface Shape { f: Footprint; own: Int32Array; wide: Int32Array }
 
 /** Best free position for a shape: tight against what is there, or centered on an empty plate. */
-function find(p: Plate, s: Shape): { x: number; y: number; cost: number } | null {
+function find(p: Plate, s: Shape, gap: number): { x: number; y: number; cost: number } | null {
   let best: { x: number; y: number; cost: number } | null = null;
   const mx = p.nx - s.f.nx, my = p.ny - s.f.ny;
   if (mx < 0 || my < 0) return null;
@@ -74,7 +78,7 @@ function find(p: Plate, s: Shape): { x: number; y: number; cost: number } | null
     for (let x = 0; x <= mx; x += x === mx ? 1 : Math.min(step, mx - x)) {
       const cost = Math.hypot(x + s.f.nx / 2 - p.cx, y + s.f.ny / 2 - p.cy);
       if (best && cost >= best.cost) continue;
-      if (!hits(p, s.wide, x - GAP, y - GAP)) best = { x, y, cost };
+      if (!hits(p, s.wide, x - gap, y - gap)) best = { x, y, cost };
     }
   }
   return best;
@@ -104,7 +108,8 @@ function towerSpot(p: Plate, printer: PrinterProfile, colors: number): [number, 
  * Returns null when a part does not fit an empty plate.
  */
 export function pack(items: PackItem[], printer: PrinterProfile, groups?: number[], needTower = true, maxColors = 32): PackResult | null {
-  const shapes = items.map((it) => it.turns.map((f): Shape => ({ f, own: listed(f), wide: listed(grown(f, GAP)) })));
+  const gap = items.some((i) => i.supports) ? SUPPORT_GAP : GAP;
+  const shapes = items.map((it) => it.turns.map((f): Shape => ({ f, own: listed(f), wide: listed(grown(f, gap)) })));
   const order = items.map((_, i) => i).sort((a, b) => shapes[b][0].own.length - shapes[a][0].own.length);
   const plates: (Plate & { group: number })[] = [];
   const spots: Spot[] = new Array(items.length);
@@ -112,7 +117,7 @@ export function pack(items: PackItem[], printer: PrinterProfile, groups?: number
     const mix = p.colors | items[i].colors, many = bits(mix) > 1;
     if (p.items && bits(mix) > maxColors) return false;
     if (many && printer.reach && printer.reach.both[1] - printer.reach.both[0] !== printer.reach.one[1] - printer.reach.one[0] && bits(p.colors) <= 1 && p.items) return false;
-    const options = shapes[i].map((s, turn) => ({ turn, s, at: find(p, s) })).filter((o) => o.at).sort((a, b) => a.at!.cost - b.at!.cost);
+    const options = shapes[i].map((s, turn) => ({ turn, s, at: find(p, s, gap) })).filter((o) => o.at).sort((a, b) => a.at!.cost - b.at!.cost);
     for (const o of options) {
       const spare = p.taken.slice();
       const { x, y } = o.at!;
@@ -123,7 +128,7 @@ export function pack(items: PackItem[], printer: PrinterProfile, groups?: number
         let ok = false;
         for (const [sx, sy] of [[0, 0], [p.nx - o.s.f.nx, 0], [0, p.ny - o.s.f.ny], [p.nx - o.s.f.nx, p.ny - o.s.f.ny], [x, 0], [x, p.ny - o.s.f.ny], [0, y], [p.nx - o.s.f.nx, y]]) {
           p.taken.set(spare);
-          if (hits(p, o.s.wide, sx - GAP, sy - GAP)) continue;
+          if (hits(p, o.s.wide, sx - gap, sy - gap)) continue;
           mark(p, o.s.own, sx, sy);
           const t = towerSpot(p, printer, bits(mix));
           if (t) { commit(p, i, o.turn, o.s, sx, sy, mix, t); ok = true; break; }

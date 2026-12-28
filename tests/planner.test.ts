@@ -149,6 +149,16 @@ describe('planning', () => {
     p.dispose();
   });
 
+  it('leaves more room between parts that need supports', () => {
+    const f = { nx: 10, ny: 10, cells: new Uint8Array(100).fill(1) };
+    const apart = (supports: boolean) => {
+      const [a, b] = pack([{ turns: [f], colors: 1, supports }, { turns: [f], colors: 1, supports }], printer('bambu-p2s'))!.spots;
+      return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)) - 20;
+    };
+    expect(apart(false)).toBeGreaterThanOrEqual(4);
+    expect(apart(true)).toBeGreaterThanOrEqual(8);
+  });
+
   it('keeps support blockers only while the part stands as it came', async () => {
     const p = new Planner();
     await p.open([item('Arch', box(60, 30, 40), { guides: [{ role: 'support_blocker', mesh: box(10, 10, 10, [0, 0, 5]) }] })], 'arch');
