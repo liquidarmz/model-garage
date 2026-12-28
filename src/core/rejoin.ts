@@ -3,9 +3,10 @@ import { fromSolid, simplified, solidBounds, solidFromMesh, toSolid, dot } from 
 import { TriTree } from './bvh';
 import { type FlatFace, type Fit, FaceFinder, combineFaces, fitFaces } from './flatFaces';
 import type { ModelItem } from './loaders';
+import { fillPockets } from './pockets';
 import { IDENTITY, type Mat4, invRigid, mapPoint, moveBy, mulMat, turnAbout } from './mat';
 import { type Mate, type PlaceHints, PuzzleSolver } from './puzzle';
-import { type TriMesh, type Vec3, pickTriangles, shellTriangles, splitShells, transformMesh, triAdjacency, triangleNormalsAndAreas } from './mesh';
+import { type TriMesh, type Vec3, computeBounds, pickTriangles, shellTriangles, splitShells, transformMesh, triAdjacency, triangleNormalsAndAreas } from './mesh';
 import { FILLER, type FlatSeam, fillContact, fillFlatSeam, findContact, flatSeam, plugSlot, sharedRegion } from './seam';
 
 /** Widest gap (lost layers) bridged between two matching flat faces, mm. */
@@ -659,6 +660,19 @@ export class RejoinSession {
     const overlap = Math.max(0, 1 - solid.volume() / total);
     for (const p of parts) p.delete();
     let mesh = fromSolid(solid);
+    // A ball in a roomy socket leaves a hollow behind a thin slit.
+    const plugs = this.matches.filter((m) => !m.fa && use[m.a] && use[m.b]).map((m) => {
+      const [A, B] = [m.a, m.b].map((i) => computeBounds(transformMesh(this.pieces[i].mesh, this.pieces[i].matrix).positions));
+      return { min: A.min.map((v, k) => Math.max(v, B.min[k])) as Vec3, max: A.max.map((v, k) => Math.min(v, B.max[k])) as Vec3 };
+    });
+    const pockets = fillPockets(wasm, mesh, plugs);
+    if (pockets.length) {
+      const filled = wasm.Manifold.union([solid, ...pockets]);
+      for (const p of pockets) p.delete();
+      solid.delete();
+      solid = filled;
+      mesh = fromSolid(solid);
+    }
     solid.delete();
     this.progress('Clearing old connector holes');
     // Sort the result's shells: real bodies, hidden cavities, hollows worth keeping, and crumbs.

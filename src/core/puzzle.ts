@@ -113,8 +113,12 @@ export class PuzzleSolver {
     const n = this.pieces.length;
     if (!this.mates) {
       this.mates = [];
+      const size = (i: number) => this.pts[i].each * this.pts[i].count, biggest = Math.max(...this.pieces.map((_, i) => size(i)));
       for (let a = 0, k = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
         this.progress(`Trying the pieces against each other (${Math.round((++k / (n * (n - 1))) * 200)}%)`);
+        // Loose pins and magnets come in sets; they join the big pieces, never each other.
+        if (Math.max(size(a), size(b)) < biggest * 0.1 && this.twins(a, b)) continue;
+
         this.mates.push(...this.pair(a, b));
       }
     }
@@ -144,6 +148,7 @@ export class PuzzleSolver {
     }
     // Turns the file suggests: how the maker assembled the pieces, or how they were designed.
     const turns = [A.hints?.assembly && B.hints?.assembly && mulMat(invRigid(A.hints.assembly), B.hints.assembly), A.hints?.design && B.hints?.design ? mulMat(invRigid(A.hints.design), B.hints.design) : IDENTITY].filter((m) => !!m) as Mat4[];
+    const told = !!(A.hints?.design && B.hints?.design) || !!(A.hints?.assembly && B.hints?.assembly);
     const free = this.ballMates(a, b, turns);
     const pairs: { fa: FlatFace; fb: FlatFace; ratio: number; size: number }[] = [];
     for (const fa of A.faces.slice(0, 24)) for (const fb of B.faces.slice(0, 24)) {
@@ -184,7 +189,9 @@ export class PuzzleSolver {
         m = { contact: 0, clash: 1 };
       }
       if (!m.contact) continue;
-      const hint = this.hint(matrix, turns);
+      // Turns nobody chose are only a slight reason to believe a fit.
+      const hint = this.hint(matrix, turns) * (told ? 1 : 0.9);
+      if (!(hint > 0.97) && this.leaning(a, b, matrix)) continue;
       const same = good.find((g) => near(g.matrix, matrix, this.pts[b]));
       if (same) { if (fit(m) > same.contact) Object.assign(same, { matrix, contact: fit(m), hint }); } else good.push({ a, b, matrix, contact: fit(m), hint });
     }
@@ -195,6 +202,27 @@ export class PuzzleSolver {
       if (kept.length < 10 && kept.filter((o) => Math.hypot(...mapPoint(o.matrix, mid).map((v, k) => v - c[k])) < 3).length < 4) kept.push(m);
     }
     return kept;
+  }
+
+  /** One flat face lying on part of a bigger one proves nothing: any two boxes do that. */
+  private leaning(a: number, b: number, m: Mat4): boolean {
+    const A = this.pts[a], B = this.pts[b], step = 3, sum = [0, 0, 0], mid = [0, 0, 0], seen: Vec3[] = [];
+    for (let s = 0; s < B.count; s += step) {
+      const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
+      const h = A.zones.at(q[0], q[1], q[2]) ? null : A.tree.closest(q[0], q[1], q[2], TOUCH);
+      if (!h) continue;
+      const n = mapDir(m, [B.n[o], B.n[o + 1], B.n[o + 2]]), t = h.tri * 3;
+      if (n[0] * A.tn[t] + n[1] * A.tn[t + 1] + n[2] * A.tn[t + 2] > -0.8) continue;
+      seen.push(n);
+      for (let k = 0; k < 3; k++) { sum[k] += n[k]; mid[k] += q[k]; }
+    }
+    const long = Math.hypot(...sum);
+    if (!seen.length || long < seen.length * 0.8) return false;
+    const n = sum.map((v) => v / long) as Vec3;
+    if (seen.filter((x) => dot(x, n) > 0.97).length < seen.length * 0.93) return false;
+    const c = mid.map((v) => v / seen.length) as Vec3, back = invRigid(m), contact = seen.length * step * B.each;
+    const face = (i: number, at: Vec3, dir: Vec3) => Math.max(0, ...this.pieces[i].faces.filter((f) => dot(f.normal, dir) > 0.97 && Math.abs(dot(f.normal, at) - dot(f.normal, f.center)) < 1).map((f) => f.area));
+    return contact < 0.6 * Math.max(face(a, c, n.map((x) => -x) as Vec3), face(b, mapPoint(back, c), mapDir(back, n)));
   }
 
   private hint(m: Mat4, turns: Mat4[]): number {
@@ -211,8 +239,10 @@ export class PuzzleSolver {
       const add = (turn: Mat4) => {
         const q = mapPoint(turn, y.center);
         const at = mulMat(moveBy(x.center.map((v, k) => v - q[k]) as Vec3), turn);
-        for (const matrix of [at, this.settle(a, b, at)]) {
-          const m = this.measure(a, b, matrix), hint = this.hint(matrix, turns);
+        // A quick look rules out most of them.
+        if (this.measure(a, b, at, 220, 1.2, 220).clash > 0.2 || this.measure(a, b, at, 900, 1.2, 700).clash > 0.15) return false;
+        for (const next of [() => at, () => this.settle(a, b, at)]) {
+          const matrix = next(), m = this.measure(a, b, matrix), hint = this.hint(matrix, turns);
           if (m.contact < LEAST || m.clash > allowed(hint)) continue;
           good.push({ a, b, matrix, contact: fit(m), hint, ball: true });
           return true;
