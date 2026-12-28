@@ -287,7 +287,7 @@ export class GeometryEngine {
     return { report, summary: p.summary! };
   }
 
-  async planWhole(printer: PrinterProfile): Promise<PrintPlan | null> { return this.needPlanner().wholePlan(printer); }
+  async planWhole(printer: PrinterProfile, loose = true): Promise<PrintPlan | null> { return this.needPlanner().wholePlan(printer, loose); }
 
   async planFor(printer: PrinterProfile): Promise<PrintPlan[]> { return this.needPlanner().plans(printer); }
 

@@ -843,6 +843,14 @@ export class RejoinSession {
     };
   }
 
+  /** The pieces that stay out of the fused model, standing the way the file had them, in the color picked for them. */
+  loose(): { name: string; solid: Manifold }[] {
+    return this.pieces.filter((p) => !p.include).map((p) => ({
+      name: p.name,
+      solid: p.slot === undefined ? p.solid.translate([0, 0, 0]) : solidFromMesh(this.wasm, { ...p.mesh, colors: new Uint8Array(p.mesh.indices.length / 3).fill(p.slot) }),
+    }));
+  }
+
   private near(a: number, b: number, pad: number): boolean {
     const A = this.pieces[a].solid.transform(this.pieces[a].matrix as never), B = this.pieces[b].solid.transform(this.pieces[b].matrix as never);
     const r = boxesMeet(A, B, pad);

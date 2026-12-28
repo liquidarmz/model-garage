@@ -24,6 +24,9 @@ interface PlanState {
   printer: string;
   /** The fused model on each printer; null when it can't go there in one piece. */
   whole: Record<string, PrintPlan | null>;
+  /** Print the pieces that were left out next to the fused model. */
+  beside: boolean;
+  setBeside(on: boolean): Promise<void>;
   /** Every other way, worked out only when asked for. */
   plans: Record<string, PrintPlan[]>;
   picked: string | null;
@@ -95,7 +98,7 @@ export const usePlans = create<PlanState>((set, get) => {
     const id = get().printer;
     if (get().report && !get().apart) {
       if (!(id in get().whole)) {
-        const plan = await engine.planWhole(profile(id));
+        const plan = await engine.planWhole(profile(id), get().beside);
         if (!fresh()) return;
         set({ whole: { ...get().whole, [id]: plan } });
       }
@@ -159,7 +162,7 @@ export const usePlans = create<PlanState>((set, get) => {
 
   return {
     screen: 'plan', summary: null, files: [], puzzle: null, palette: ['#D0D0D0'], stage: 'print', report: null, apart: false,
-    goal: start.goal, printer: start.printer, whole: {}, plans: {}, picked: null, view: null, busy: null, error: null, saved: null,
+    goal: start.goal, printer: start.printer, whole: {}, beside: true, plans: {}, picked: null, view: null, busy: null, error: null, saved: null,
     setScreen: (screen) => set({ screen }),
     open: (files) => begin(files, async () => engine.planOpen(await Promise.all(files.map(async (f) => ({ name: f.name, buffer: await f.arrayBuffer() }))))),
     sample: () => begin([], () => engine.planSample()),
@@ -207,6 +210,10 @@ export const usePlans = create<PlanState>((set, get) => {
       set({ printer, view: null, picked: null, saved: null }); keep();
       if (get().summary && get().stage === 'print') await work(`Checking the ${profile(printer).name}`, fit);
     },
+    setBeside: async (beside) => {
+      set({ beside, whole: {}, view: null, picked: null, saved: null });
+      await work('Laying it out again', fit);
+    },
     compare: () => work('Trying the other ways to print it', (fresh) => others(fresh, false)),
     pick: (plan) => { if (plan.id !== get().picked) show(plan).catch((e) => set({ error: message(e) })); },
     download: async () => {
@@ -215,7 +222,7 @@ export const usePlans = create<PlanState>((set, get) => {
       const p = profile(printer);
       await work('Writing the slicer project', async () => {
         const bytes = await engine.planExport(view.plan, p);
-        const how = view.plan.set === 'whole' && view.plan.pieces.length === 1 ? (view.plan.scale < 1 ? `whole ${Math.round(view.plan.scale * 100)}%` : 'whole') : view.plan.title;
+        const how = view.plan.set.startsWith('whole') ? (view.plan.scale < 1 ? `whole ${Math.round(view.plan.scale * 100)}%` : 'whole') : view.plan.title;
         const file = `${summary.name} - ${how} - ${p.name.replace(/^(Bambu Lab|Snapmaker) /, '')}.3mf`.replace(/[\\/:*?"<>|%]+/g, '');
         set({ saved: await saveFile(file, bytes) });
       });

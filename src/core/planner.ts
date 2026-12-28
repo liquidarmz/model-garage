@@ -84,6 +84,8 @@ export class Planner {
   private files: PartSet = { id: 'files', parts: [], seams: 0, notes: [] };
   private whole: PartSet | null = null;
   private wholeSolid: Manifold | null = null;
+  /** The fused model together with the pieces that were left out of it. */
+  private beside: PartSet | null = null;
   private solids: Manifold[] = [];
   private source: ModelItem[] = [];
   private session: RejoinSession | null = null;
@@ -198,6 +200,9 @@ export class Planner {
     if (report.straysDropped) extra.push(`Left out ${plural(report.straysDropped, 'loose lump')} in the file that touched nothing.`);
     if (report.tied) extra.push(`Tied on ${plural(report.tied, 'bit')} that floated in the air.`);
     this.whole = { id: 'whole', parts: [preparePart(this.name, up, 0)], seams: 0, notes: extra };
+    const loose = this.puzzle.loose();
+    this.beside = loose.length ? { id: 'whole+', parts: [...this.whole.parts, ...loose.map((l) => preparePart(l.name, l.solid, 0))], seams: 0, notes: extra } : null;
+    for (const l of loose) l.solid.delete();
     this.cuts.clear();
     this.merged.clear();
     this.summary!.palette = palette;
@@ -205,14 +210,23 @@ export class Planner {
     return report;
   }
 
-  /** The fused model on one printer: full size when it fits, or as big as it goes. */
-  wholePlan(printer: PrinterProfile): PrintPlan | null {
+  /** The fused model on one printer: full size when it fits, or as big as it goes. `loose` adds the pieces that were left out. */
+  wholePlan(printer: PrinterProfile, loose = true): PrintPlan | null {
     if (!this.whole) return null;
     const set = this.fitColors(this.whole, printer);
     this.progress(`Fitting it on the ${printer.name}`);
     // A figure belongs on its feet: only turn it when that saves a lot or makes it a good deal bigger.
     const best = this.arrange(printer, set, 'whole') ?? this.shrink(printer, set), stand = this.standing(printer, set);
     const plan = stand && best && stand.scale >= best.scale * 0.8 && score(stand, 'balanced') < score(best, 'balanced') * 1.3 ? stand : best ?? stand;
+    if (plan && loose && this.beside) {
+      const all = this.fitColors(this.beside, printer);
+      const poses = all.parts.map((p, i): Pose => {
+        const rot = i ? UPRIGHT : plan.pieces[0].rot;
+        return { ...measure(p, rot, this.h, plan.scale), rot, asMade: rot === UPRIGHT, steady: 1, cost: 0 };
+      });
+      const both = this.lay(printer, all, poses, plan.kind, plan.scale);
+      if (both) return this.explain([both], printer)[0];
+    }
     return plan && this.explain([plan], printer)[0];
   }
 
@@ -454,6 +468,7 @@ export class Planner {
   private rawParts(set: string): PartSet {
     if (set === 'files') return this.files;
     if (set === 'whole' && this.whole) return this.whole;
+    if (set === 'whole+' && this.beside) return this.beside;
     const cut = this.cuts.get(set.slice(4));
     if (!cut) throw new Error('That plan is no longer available.');
     return cut;
@@ -550,6 +565,7 @@ export class Planner {
     this.solids = [];
     this.wholeSolid?.delete();
     this.wholeSolid = null;
+    this.beside = null;
     this.whole = null;
     this.cuts.clear();
     this.merged.clear();

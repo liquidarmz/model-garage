@@ -116,6 +116,18 @@ describe('planning', () => {
     q.dispose();
   });
 
+  it('prints pieces that found no place next to the fused model', async () => {
+    const p = new Planner();
+    await p.open([item('Top', box(40, 40, 20, [0, 0, 10])), item('Bottom', box(40, 40, 20, [0, 0, -10])), item('Badge', box(18, 7, 12, [60, 0, 0]))], 'split');
+    expect(await p.assemble()).not.toBeNull();
+    const badge = p.puzzle.state().pieces.findIndex((x) => x.name.startsWith('Badge'));
+    p.puzzle.edit({ kind: 'include', piece: badge, on: false });
+    await p.fuse();
+    const both = p.wholePlan(printer('bambu-p2s'))!, one = p.wholePlan(printer('bambu-p2s'), false)!;
+    expect([both.pieces.length, both.scale, both.plates.length, one.pieces.length]).toEqual([2, 1, 1, 1]);
+    p.dispose();
+  });
+
   it('does not fuse unrelated files that sit inside each other', async () => {
     const p = new Planner();
     const s = await p.open([item('Cube', box(40, 40, 40)), item('Slab', box(70, 20, 12)), item('Post', box(9, 13, 60))], 'pile');

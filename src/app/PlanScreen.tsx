@@ -96,12 +96,12 @@ function Welcome({ quiet }: { quiet: boolean }) {
 }
 
 function PrintPanel() {
-  const { summary, puzzle, report, apart, printer, whole, plans, goal, setGoal, picked, view, busy, saved, setPrinter, compare, back, download, forcePuzzle } = usePlans();
+  const { summary, puzzle, report, apart, printer, whole, plans, goal, setGoal, picked, view, busy, saved, setPrinter, compare, back, download, forcePuzzle, beside, setBeside } = usePlans();
   const list = useMemo(() => rank(plans[printer] ?? [], goal), [plans, printer, goal]);
   if (!summary) return null;
   const p = PRINTERS.find((x) => x.id === printer)!;
-  const plan = view?.plan, one = !!plan && plan.set === 'whole' && plan.pieces.length === 1;
-  const size = plan?.pieces[0]?.size.map((v) => Math.round(v * (plan.pieces.length === 1 ? 1 : 0)));
+  const plan = view?.plan, one = !!plan && plan.set.startsWith('whole'), loose = report && !apart ? report.leftOut.length : 0;
+  const size = plan?.pieces[0]?.size.map((v) => Math.round(v));
   const state = summary.rejoin.state, tooBig = !!report && !apart && whole[printer] === null;
   return (
     <div className="panel-body">
@@ -118,12 +118,18 @@ function PrintPanel() {
         </select>
       </label>
 
+      {loose > 0 && (
+        <label className="check"><input type="checkbox" checked={beside} disabled={!!busy} onChange={(e) => void setBeside(e.target.checked)} />
+          Also print the {loose === 1 ? 'piece that was' : `${loose} pieces that were`} left out, next to it
+        </label>
+      )}
+
       {plan && (
         <div className="card">
           <div className="card-title">{one ? (plan.scale < 1 ? `One piece at ${Math.round(plan.scale * 100)}% size` : 'One piece, full size') : plan.title}</div>
-          <p className="muted">{one && plan.scale < 1 ? `Full size does not fit the ${short(p)} in one piece, so it is shrunk to fit.` : one ? 'Nothing to glue.' : plan.summary}</p>
+          <p className="muted">{one && plan.scale < 1 ? `Full size does not fit the ${short(p)} in one piece, so it is shrunk to fit.` : one ? (loose ? 'The joints are solid.' : 'Nothing to glue.') : plan.summary}</p>
           <Facts plan={plan} />
-          {one && size && <p className="hint">{size.join(' x ')} mm as it stands on the plate.</p>}
+          {one && size && <p className="hint">{size[2]} mm tall as it stands on the plate.</p>}
           <Notes plan={plan} />
         </div>
       )}
