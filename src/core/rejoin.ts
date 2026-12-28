@@ -20,7 +20,7 @@ const PLAY = 1.3;
 /** More pieces than this take too long to try against each other. */
 const PUZZLE_MAX = 30;
 
-/** Pieces with more triangles than this are thinned out a hair when they are read. */
+/** Pieces with more triangles than this are thinned out a hair before fusing. */
 const DENSE = 100_000;
 
 interface Piece {
@@ -216,8 +216,6 @@ export class RejoinSession {
   }
 
   private add(name: string, group: number, source: number, item: number, solid: Manifold, notes: string[], hints?: PlaceHints) {
-    // Sculpts come far finer than any nozzle; drop what is under a few thousandths of a millimeter.
-    if (solid.numTri() > DENSE) { const thin = solid.simplify(0.003); solid.delete(); solid = thin; }
     const mesh = fromSolid(solid);
     const finder = new FaceFinder(mesh);
     const faces = finder.all(3);
@@ -727,7 +725,11 @@ export class RejoinSession {
         if (f && j.area > f.area * 0.8) for (const t of f.tris) colors[t] = FILLER;
       }
       const s = solidFromMesh(wasm, { ...p.mesh, colors });
-      parts.push(s.transform(p.matrix as never));
+      // Sculpts come far finer than any nozzle: drop what is under a hundredth of a millimeter.
+      // Only now, because thinning can tear up the cut faces the matching depends on.
+      const fine = colors.length > DENSE ? s.simplify(0.01) : s;
+      parts.push(fine.transform(p.matrix as never));
+      if (fine !== s) fine.delete();
       s.delete();
     });
     const seams: FlatSeam[] = [];
