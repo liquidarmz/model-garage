@@ -142,14 +142,16 @@ Fused models, downloaded from the app for a P2S and sliced in Bambu Studio 2.9.2
 
 | Model | Pieces | Size | App's estimate | Sliced |
 | --- | --- | --- | --- | --- |
-| Biggie | 6 | 62% | 45 h | 43.1 h, 954 g |
-| Weezy | 6 | 58% | 40.5 h | 38.4 h, 727 g |
-| ODB | 6 | 59% | 52.8 h | 51.1 h, 953 g |
-| Road Runner | 15 | 72% | 52 h | 49.5 h, 933 g |
-| Majora's Mask | 4 | 67% | 58.3 h | 55.4 h, 870 g |
+| Biggie | 6 | 61% | 43.8 h | 43.1 h, 941 g |
+| Weezy | 6 | 58% | 40.5 h | 38.5 h, 727 g |
+| ODB | 6 | 58% | 51 h 30 min | 50.0 h, 927 g |
+| Road Runner | 15 | 67% | 42.3 h | 39.9 h, 775 g |
+| Majora's Mask | 4 | 67% | 57 h | 54.5 h, 854 g |
 | HeiHei | 10 | 100% | 21.5 h | 21.1 h, 433 g |
+| World Cup trophy | 7 | 68% | 22.8 h | 21.6 h, 420 g |
+| POP | 8 | 100% | 5.8 h | 5.5 h, 113 g |
 
-Most of that time and filament is color changes: ODB itself is 375 g.
+Most of that time and filament is color changes: ODB itself is 360 g.
 
 Planner exports sliced for real, in Bambu Studio 2.9.2 on Linux with the same settings on both sides of a row: 0.4 mm nozzle and the standard profile unless the row says otherwise. None of these has been printed yet. The mask was also sliced for a P2S scaled to 83% (140 h estimated, 144 h sliced) and recut into four (178 h and 178 h).
 
