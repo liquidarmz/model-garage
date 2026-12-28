@@ -26,7 +26,7 @@ export interface Tuning {
 }
 
 /** Seconds on a P2S per unit of `Features`. */
-export const RATE = { wall: 48.5, painted: 56, border: 148, inside: 0.36, solid: 1.5, hang: 17.8, sides: 3.4 };
+export const RATE = { wall: 23.9, layer: 0.5, painted: 57.4, border: 184, inside: 0.22, solid: 1.8, hang: 105, sides: 6.5 };
 /** Grams of PLA per unit of `Features`: one wall loop, one solid layer, and fitted extras. */
 export const GRAMS = { wall: 0.104, painted: 0.32, border: 0.185, inside: 0.025, hang: 0.374, sides: 0.017 };
 

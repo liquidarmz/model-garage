@@ -136,11 +136,12 @@ export function features(items: Standing[], printer: PrinterProfile, palette: st
     for (const c of l.colorArea) { sum += c; main = Math.max(main, c); }
     f.painted += (sum - main) / l.h / 1000;
     f.border += (border ?? 0) / l.h / 1000;
-    // Skin is several layers thick: about 0.8 mm below a top face and 0.6 mm above a bottom one.
-    const deep = Math.max(1, Math.round(0.7 / l.h));
+    // Shells are about 1 mm thick under a top face and 0.6 mm above a bottom one.
+    const under = Math.max(1, Math.round(1 / l.h)), over = Math.max(1, Math.round(0.6 / l.h));
     let near = 0;
+    for (let k = 0; k < under - 1 && k < l.count; k++) near += l.top[k];
     for (let k = 0; k < l.count; k++) {
-      near += l.skin[k] - (k >= deep ? l.skin[k - deep] : 0);
+      near += l.bottom[k] - (k >= over ? l.bottom[k - over] : 0) + (k + under - 1 < l.count ? l.top[k + under - 1] : 0) - (k ? l.top[k - 1] : 0);
       f.solid += Math.min(near, Math.max(0, l.area[k] - l.wall[k] * 0.87)) / 100;
       f.volume += (l.area[k] * l.h) / 1000;
       f.wall += l.wall[k] / 1000;
@@ -163,7 +164,7 @@ export function estimatePlate(items: Standing[], printer: PrinterProfile, palett
   // Rates are for 0.2 mm layers; thinner layers print about as fast per meter.
   const thick = items[0].layers.h / 0.2;
   const walls = 0.55 + 0.225 * s.walls, fill = 0.4 + 0.04 * s.infill;
-  const body = RATE.wall * f.wall * walls + RATE.painted * f.painted + RATE.border * f.border + RATE.inside * f.inside * fill + RATE.solid * f.solid;
+  const body = RATE.wall * f.wall * walls + RATE.painted * f.painted + RATE.border * f.border + RATE.inside * (f.inside - f.solid) * fill + RATE.solid * f.solid + RATE.layer * f.layers;
   const props = s.supports ? RATE.hang * f.hang + RATE.sides * f.sides / thick : 0;
   const seconds = t.start + (body + props) * t.pace * (f.colors > 1 ? t.both : 1)
     + t.cross * (f.swaps - f.own) + t.own * f.own + t.purge * f.purge + t.tower * f.towerLayers;

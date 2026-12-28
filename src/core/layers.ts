@@ -51,8 +51,9 @@ export interface LayerStats {
   wall: Float32Array;
   /** Cross-section per layer, mm². */
   area: Float32Array;
-  /** Solid top and bottom skin per layer, mm² (before counting shell layers). */
-  skin: Float32Array;
+  /** Faces looking up and down that start in each layer, mm² (before counting the layers a shell is thick). */
+  top: Float32Array;
+  bottom: Float32Array;
   /** Filaments used in each layer, one bit per slot. */
   colors: Uint32Array;
   /** Outline length per filament, mm² of wall surface. */
@@ -65,7 +66,7 @@ const SKIN_DEPTH = 0.8;
 /** Slice a mesh (already turned, base at z = `z0`) without building outlines: only lengths, areas and colors per layer. */
 export function layerStats(p: Float32Array, m: TriMesh, z0: number, z1: number, h: number, plainSlot = 0): LayerStats {
   const count = Math.max(1, Math.ceil((z1 - z0) / h - 0.01));
-  const s: LayerStats = { h, count, wall: new Float32Array(count), area: new Float32Array(count), skin: new Float32Array(count), colors: new Uint32Array(count), colorArea: new Float32Array(32) };
+  const s: LayerStats = { h, count, wall: new Float32Array(count), area: new Float32Array(count), top: new Float32Array(count), bottom: new Float32Array(count), colors: new Uint32Array(count), colorArea: new Float32Array(32) };
   const idx = m.indices, col = m.colors;
   // Outline length per layer and color, so specks a slicer would drop don't count as a color change.
   const slots = col ? [...new Set(col)].filter((c) => c < 32) : [plainSlot];
@@ -86,7 +87,7 @@ export function layerStats(p: Float32Array, m: TriMesh, z0: number, z1: number, 
     // Slopes flatter than about 30 degrees show as top or bottom skin.
     if (Math.abs(nz) > nl * 0.85) {
       const k = Math.min(count - 1, Math.max(0, Math.floor(((lo + hi) / 2) / h - (nz > 0 ? 0.5 : -0.5) + 1e-6)));
-      s.skin[k] += Math.abs(nz) / 2;
+      (nz > 0 ? s.top : s.bottom)[k] += Math.abs(nz) / 2;
       const from = nz > 0 ? (lo + hi) / 2 - SKIN_DEPTH : (lo + hi) / 2, to = nz > 0 ? (lo + hi) / 2 : (lo + hi) / 2 + SKIN_DEPTH * 0.75;
       for (let j = Math.max(0, Math.floor(from / h + 0.5)); j < count && (j + 0.5) * h < to; j++) flat[j * slots.length + r] += Math.abs(nz) / 2;
     }

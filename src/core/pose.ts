@@ -133,7 +133,7 @@ function rotations(part: Part): Rot[] {
 function stretched(l: LayerStats, f: number, h: number): LayerStats {
   const count = l.count * f;
   const spread = (a: Float32Array, k: number) => Float32Array.from({ length: count }, (_, i) => a[Math.floor(i / f)] * k);
-  return { h, count, wall: spread(l.wall, 1), area: spread(l.area, 1), skin: spread(l.skin, 1 / f), colors: Uint32Array.from({ length: count }, (_, i) => l.colors[Math.floor(i / f)]), colorArea: l.colorArea };
+  return { h, count, wall: spread(l.wall, 1), area: spread(l.area, 1), top: spread(l.top, 1 / f), bottom: spread(l.bottom, 1 / f), colors: Uint32Array.from({ length: count }, (_, i) => l.colors[Math.floor(i / f)]), colorArea: l.colorArea };
 }
 
 /** Measure a part standing a certain way. Turning it on the plate changes nothing here, so results are kept. */
