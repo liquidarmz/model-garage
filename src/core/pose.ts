@@ -99,7 +99,8 @@ function extent(hull: Float32Array, r: Rot): Vec3 {
 /** Room a printer offers: width, depth, height. Two-nozzle printers lose some width when both nozzles work. */
 export function room(p: PrinterProfile, colors: number): Vec3 {
   const w = p.reach ? (colors > 1 ? p.reach.both[1] - p.reach.both[0] : p.reach.one[1] - p.reach.one[0]) : p.volume[0];
-  return [w - 6, p.volume[1] - 6, p.volume[2] - 1];
+  // The nozzle lifts 3 mm at every filament change, and the printer refuses a file that lifts past its top.
+  return [w - 6, p.volume[1] - 6, p.volume[2] - (colors > 1 ? 4 : 1)];
 }
 
 /** How much the part could grow (or must shrink, below 1) to fill the room, and the turn on the plate that allows it. */

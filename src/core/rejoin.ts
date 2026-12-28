@@ -1,5 +1,5 @@
 import type { Manifold, ManifoldToplevel } from 'manifold-3d';
-import { fromSolid, simplified, solidBounds, solidFromMesh, toSolid, cross, dot, normalize } from './geometry';
+import { cross, dot, fromSolid, normalize, simplified, solidBounds, solidFromMesh, toSolid } from './geometry';
 import { TriTree } from './bvh';
 import { type FlatFace, type Fit, FaceFinder, combineFaces, fitFaces } from './flatFaces';
 import type { ModelItem } from './loaders';
@@ -19,6 +19,9 @@ const SUNK = 0.35;
 const PLAY = 1.3;
 /** More pieces than this take too long to try against each other. */
 const PUZZLE_MAX = 30;
+
+/** Pieces with more triangles than this are thinned out a hair when they are read. */
+const DENSE = 100_000;
 
 interface Piece {
   name: string;
@@ -211,6 +214,8 @@ export class RejoinSession {
   }
 
   private add(name: string, group: number, source: number, item: number, solid: Manifold, notes: string[], hints?: PlaceHints) {
+    // Sculpts come far finer than any nozzle; drop what is under a hundredth of a millimeter.
+    if (solid.numTri() > DENSE) { const thin = solid.simplify(0.01); solid.delete(); solid = thin; }
     const mesh = fromSolid(solid);
     const finder = new FaceFinder(mesh);
     const faces = finder.all(3);
@@ -322,14 +327,15 @@ export class RejoinSession {
     if (this.scattered()) this.puzzle();
     // Small pieces that belong nowhere are almost always loose connector pins.
     const biggest = Math.max(...this.pieces.map((p) => p.volume));
-    const main = this.mainCluster();
+    const main = this.mainCluster(), along: number[] = [];
     // A loose shell nothing connects to keeps its place next to the rest of its own part.
     this.pieces.forEach((p, i) => {
       if (main.has(i) || p.matrix !== p.home) return;
       const kin = this.pieces.find((q, k) => main.has(k) && (q.source === p.source || (q.item === p.item && q.matrix === q.home)));
-      if (kin) p.matrix = kin.matrix;
+      if (kin) { p.matrix = kin.matrix; along.push(i); }
     });
     this.pieces.forEach((p, i) => { p.include = main.has(i) || p.volume > biggest * 0.03; });
+    if (this.moved || this.pieces.every((p, i) => !p.include || main.has(i))) this.settle([...main], along);
   }
 
   /** Straight cuts first: big flat faces with the same outline, even with some height lost between them. */
@@ -363,6 +369,38 @@ export class RejoinSession {
     });
     votes.sort((x, y) => y.weight - x.weight);
     return votes[0]?.turn ?? null;
+  }
+
+  /** Soles and other flat undersides show how a model stands: turn it when it clearly rests on something better than now. */
+  private settle(ids: number[], along: number[]) {
+    const meshes = ids.map((i) => transformMesh(fromSolid(this.light(i)), this.pieces[i].matrix));
+    const points: Vec3[] = [];
+    for (const m of meshes) for (let v = 0; v < m.positions.length; v += 3) points.push([m.positions[v], m.positions[v + 1], m.positions[v + 2]]);
+    const shell = this.wasm.Manifold.hull(points), hull = fromSolid(shell);
+    shell.delete();
+    const corner = (m: TriMesh, t: number, k: number): Vec3 => { const v = m.indices[t * 3 + k] * 3; return [m.positions[v], m.positions[v + 1], m.positions[v + 2]]; };
+    const face = (m: TriMesh, t: number) => {
+      const [a, b, c] = [0, 1, 2].map((k) => corner(m, t, k)), n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]), long = Math.hypot(...n);
+      return { n: normalize(n), at: a, area: long / 2 };
+    };
+    const planes: { n: Vec3; d: number; area: number }[] = [{ n: [0, 0, -1], d: points.reduce((m, p) => Math.max(m, -p[2]), -Infinity), area: 0 }];
+    for (let t = 0; t < hull.indices.length / 3; t++) {
+      const { n, at, area } = face(hull, t);
+      if (!(area > 0)) continue;
+      const same = planes.find((p) => dot(p.n, n) > 0.9995);
+      if (same) same.area += area; else planes.push({ n, d: dot(n, at), area });
+    }
+    const [now, ...rest] = planes, tries = [now, ...rest.sort((a, b) => b.area - a.area).slice(0, 24)], touch = tries.map(() => 0);
+    for (const m of meshes) for (let t = 0; t < m.indices.length / 3; t++) {
+      const { n, area } = face(m, t);
+      tries.forEach((p, i) => { if (dot(n, p.n) > 0.996 && [0, 1, 2].every((k) => dot(p.n, corner(m, t, k)) > p.d - 0.5)) touch[i] += area; });
+    }
+    const best = touch.indexOf(Math.max(...touch)), pick = tries[best];
+    if (!best || touch[best] < pick.area * 0.25 || touch[best] < touch[0] * 4) return;
+    const down = pick.n, u = normalize(Math.abs(down[0]) < 0.9 ? cross(down, [1, 0, 0]) : cross(down, [0, 1, 0])), up = down.map((v) => -v) as Vec3, w = cross(up, u);
+    const turn: Mat4 = [u[0], w[0], up[0], 0, u[1], w[1], up[1], 0, u[2], w[2], up[2], 0, 0, 0, 0, 1];
+    for (const i of [...ids, ...along]) this.pieces[i].matrix = mulMat(turn, this.pieces[i].matrix);
+    this.findJoints();
   }
 
   private solve(): PuzzleSolver {

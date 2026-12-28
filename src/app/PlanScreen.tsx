@@ -121,7 +121,7 @@ function PrintPanel() {
       {plan && (
         <div className="card">
           <div className="card-title">{one ? (plan.scale < 1 ? `One piece at ${Math.round(plan.scale * 100)}% size` : 'One piece, full size') : plan.title}</div>
-          <p className="muted">{one && plan.scale < 1 ? `Full size does not fit the ${short(p)} in one piece, so this is the biggest that does.` : one ? 'Nothing to glue.' : plan.summary}</p>
+          <p className="muted">{one && plan.scale < 1 ? `Full size does not fit the ${short(p)} in one piece, so it is shrunk to fit.` : one ? 'Nothing to glue.' : plan.summary}</p>
           <Facts plan={plan} />
           {one && size && <p className="hint">{size.join(' x ')} mm as it stands on the plate.</p>}
           <Notes plan={plan} />
