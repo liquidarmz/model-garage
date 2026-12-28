@@ -176,7 +176,7 @@ export class PuzzleSolver {
       // A quick look rules out most of them.
       if (this.measure(a, b, t, 220, 1.2, 220).clash > 0.2) continue;
       const r = this.measure(a, b, t, 900, 1.2, 700);
-      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: fit(r, true) * trust(this.hint(t, turns)), locked: fit(r) });
+      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: fit(r, true) * trust(this.hint(t, turns)), locked: fit({ ...r, clash: r.clash / 4 }) });
     }
     // Half of the closer looks go to the widest contact, half to joints that lock.
     const tried: Mat4[] = [];
@@ -196,7 +196,8 @@ export class PuzzleSolver {
       for (const next of [() => this.settle(a, b, t), () => this.settle(a, b, t, 0.5), () => t]) {
         matrix = next();
         m = this.measure(a, b, matrix);
-        if (m.contact >= LEAST && m.clash <= allowed(this.hint(matrix, turns))) break;
+        // A peg a hair off its socket gets the benefit of the doubt until the finer look below.
+        if (m.contact >= LEAST && m.clash <= Math.max(allowed(this.hint(matrix, turns)), m.lock > 0.07 ? 0.08 : 0)) break;
         m = { contact: 0, clash: 1, lock: 0 };
       }
       if (!m.contact) continue;
@@ -210,19 +211,20 @@ export class PuzzleSolver {
       if (same) { if (value > same.contact) Object.assign(same, { matrix, contact: value, hint }); } else good.push({ a, b, matrix, contact: value, hint });
     }
     // Close calls between turns need a finer look than the first samples give.
-    if (good.length > 1) for (const g of good.sort((x, y) => worth(y) - worth(x)).slice(0, 12)) {
+    for (const g of good.sort((x, y) => worth(y) - worth(x)).slice(0, 14)) {
       const old = this.measure(a, b, g.matrix);
       if (!old.contact) continue;
       let now = this.closer(a, b, g.matrix);
-      for (const reach of [1.2, 0.4]) {
+      for (const reach of [1.2, 0.8, 0.4]) {
         const next = this.settle(a, b, g.matrix, reach, this.dense(b)), m = this.closer(a, b, next);
         if (m.contact * (1 - 8 * m.clash) > now.contact * (1 - 8 * now.clash)) { g.matrix = next; now = m; }
       }
+      if (now.clash > allowed(g.hint)) { good.splice(good.indexOf(g), 1); continue; }
       g.contact *= (now.contact * Math.max(0.1, 1 - 8 * now.clash)) / (old.contact * Math.max(0.1, 1 - 8 * old.clash));
     }
     // Keep a few turns for each spot, so one round socket cannot crowd out the others.
     const kept: Mate[] = [], mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3;
-    for (const m of good.sort((x, y) => worth(y) - worth(x))) {
+    for (const m of good.filter((g) => this.measure(a, b, g.matrix).clash <= Math.max(0.05, allowed(g.hint))).sort((x, y) => worth(y) - worth(x))) {
       const c = mapPoint(m.matrix, mid);
       if (kept.length < 10 && kept.filter((o) => Math.hypot(...mapPoint(o.matrix, mid).map((v, k) => v - c[k])) < 3).length < 4) kept.push(m);
     }
