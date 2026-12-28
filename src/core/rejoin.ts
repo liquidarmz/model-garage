@@ -157,6 +157,7 @@ export class RejoinSession {
     let done = 0;
     for (const [n, item] of items.entries()) {
       // One object holding several loose shells: treat each shell as a piece.
+      const from = this.pieces.length;
       const parts = lone ? splitShells(item.parts[0]).filter((s) => s.indices.length >= 12) : item.parts;
       for (let i = 0; i < parts.length; i++) {
         const name = lone ? `Piece ${i + 1}` : (item.parts.length > 1 && item.partNames?.[i]) || item.name;
@@ -176,11 +177,29 @@ export class RejoinSession {
         const loose = item.parts.length === 1 ? separate(this.wasm, fixed.solid) : [fixed.solid];
         loose.forEach((s, k) => this.add(loose.length > 1 ? `${name} ${k + 1}` : name, loose.length > 1 ? group++ : group, source, n, s, k ? [] : fixed.repaired, item.hints));
       }
+      if (item.parts.length > 1) group = this.regroup(from, group);
       group++;
     }
     if (this.pieces.length < 2) throw new Error('There is only one piece here, so there is nothing to rejoin.');
     if (this.pieces.length > 60) throw new Error(`This has ${this.pieces.length} pieces. Rejoin handles up to 60 at a time.`);
     this.solveAll();
+  }
+
+  /** Parts of one object belong together only where they touch: a pair of hands laid side by side is two pieces. */
+  private regroup(from: number, group: number): number {
+    const list = this.pieces.slice(from), left = new Set(list);
+    let next = group;
+    while (left.size) {
+      const [first] = left, queue = [first];
+      left.delete(first);
+      while (queue.length) {
+        const p = queue.pop()!;
+        p.group = next;
+        for (const q of [...left]) if (boxesMeet(p.solid, q.solid, 1.5) && p.solid.minGap(q.solid, 1.5) < 1.5) { left.delete(q); queue.push(q); }
+      }
+      next++;
+    }
+    return next - 1;
   }
 
   private add(name: string, group: number, source: number, item: number, solid: Manifold, notes: string[], hints?: PlaceHints) {
@@ -286,7 +305,7 @@ export class RejoinSession {
     // A loose shell nothing connects to keeps its place next to the rest of its own part.
     this.pieces.forEach((p, i) => {
       if (main.has(i) || p.matrix !== p.home) return;
-      const kin = this.pieces.find((q, k) => main.has(k) && q.source === p.source);
+      const kin = this.pieces.find((q, k) => main.has(k) && (q.source === p.source || (q.item === p.item && q.matrix === q.home)));
       if (kin) p.matrix = kin.matrix;
     });
     this.pieces.forEach((p, i) => { p.include = main.has(i) || p.volume > biggest * 0.03; });

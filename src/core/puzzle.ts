@@ -171,18 +171,26 @@ export class PuzzleSolver {
       if (rank < 60) for (const f of fitFaces(this.wasm, fa, fb, true).slice(0, 8)) if (f.overlap > Math.min(0.65, ratio * 0.9)) tries.push(f.matrix);
     });
     const good: Mate[] = free;
-    const rough: { t: Mat4; value: number }[] = [];
+    const rough: { t: Mat4; value: number; locked: number }[] = [];
     for (const t of tries) {
       // A quick look rules out most of them.
       if (this.measure(a, b, t, 220, 1.2, 220).clash > 0.2) continue;
       const r = this.measure(a, b, t, 900, 1.2, 700);
-      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: fit(r, true) * trust(this.hint(t, turns)) });
+      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: fit(r, true) * trust(this.hint(t, turns)), locked: fit(r) });
     }
+    // Half of the closer looks go to the widest contact, half to joints that lock.
     const tried: Mat4[] = [];
-    for (const { t, value: guess } of rough.sort((x, y) => y.value - x.value)) {
-      if (tried.length >= 14 || guess < rough[0].value * 0.2) break;
-      if (tried.some((o) => near(o, t, this.pts[b]))) continue;
-      tried.push(t);
+    for (const by of ['value', 'locked'] as const) {
+      let left = 8;
+      rough.sort((x, y) => y[by] - x[by]);
+      for (const r of rough) {
+        if (!left || r[by] < rough[0][by] * 0.2) break;
+        if (tried.some((o) => near(o, r.t, this.pts[b]))) continue;
+        tried.push(r.t);
+        left--;
+      }
+    }
+    for (const t of tried) {
       // Snug parts can settle too deep; then a gentler nudge, or none, is the better place.
       let matrix = t, m: Fitting = { contact: 0, clash: 1, lock: 0 };
       for (const next of [() => this.settle(a, b, t), () => this.settle(a, b, t, 0.5), () => t]) {
