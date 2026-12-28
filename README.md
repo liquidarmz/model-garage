@@ -124,12 +124,12 @@ tests/          Vitest suite
 
 ## Tested
 
-Planner exports sliced for real, in Bambu Studio 2.9.2 on Linux with the same settings on both sides of a row: 0.4 mm nozzle and the standard profile unless the row says otherwise. None of these has been printed yet.
+Planner exports sliced for real, in Bambu Studio 2.9.2 on Linux with the same settings on both sides of a row: 0.4 mm nozzle and the standard profile unless the row says otherwise. None of these has been printed yet. The mask was also sliced for a P2S scaled to 83% (140 h estimated, 144 h sliced) and recut into four (178 h and 178 h).
 
 | Model | Printer | As it came | Best plan |
 | --- | --- | --- | --- |
 | Large helmet in two halves | H2S, 0.6 mm nozzle, the file's own settings | 21.3 h, 953 g | Turned: 17.3 h, 718 g |
-| Mask in four painted pieces, nine colors | H3C | 42.9 h, 987 g, 3 plates | Rejoined: 41.2 h, 927 g, 1 plate, nothing to glue |
+| Mask in four painted pieces, nine colors | H3C | 42.9 h, 987 g, 3 plates | Pieces nested: 33.2 h, 773 g, 1 plate. Rejoined: 41.2 h, 927 g, 1 plate, nothing to glue |
 | Phone stand in five parts | P2S | 1.75 h, 70 g | Turned: 1.40 h, 67 g. Rejoined: 1.60 h, 65 g, nothing to glue |
 | Two-color figure in eight parts | P2S | 3.1 h, 70 g, 2 plates | No faster way found: turned is 3.3 h, 76 g on 1 plate |
 | Two stand kits | P2S | 3.1 h and 3.3 h | No real gain, and the app says so |
