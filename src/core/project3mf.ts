@@ -84,6 +84,8 @@ export function projectSettings(t: Template, o: ProjectOptions, plates: number):
   if (keep.layerHeight && keep.layerHeight >= 0.08 && keep.layerHeight <= 0.28) set('layer_height', num(keep.layerHeight));
   if (keep.walls) set('wall_loops', String(Math.round(keep.walls)));
   if (keep.infill !== undefined) set('sparse_infill_density', `${num(keep.infill)}%`);
+  // Slicers refuse grid and most other patterns at 100% infill.
+  if ((keep.infill ?? 0) >= 100) set('sparse_infill_pattern', o.printer.slicer === 'Bambu Studio' ? 'zig-zag' : 'rectilinear');
   s.different_settings_to_system = [changed.sort().join(';'), ...many([''], n + 1)];
   const at = Array.from({ length: plates }, (_, i) => o.towers?.[i] ?? [15 + (o.printer.reach?.both[0] ?? 0), o.printer.volume[1] - 45]);
   s.wipe_tower_x = at.map((p) => num(p[0]));
@@ -91,9 +93,9 @@ export function projectSettings(t: Template, o: ProjectOptions, plates: number):
   return s;
 }
 
-function objectModel(o: ProjectObject, base: number, center: [number, number, number]): string {
+function objectModel(o: ProjectObject, id: number, base: number, center: [number, number, number]): string {
   const p = o.mesh.positions, idx = o.mesh.indices, c = o.mesh.colors;
-  const out: string[] = ['<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n  <object id="1" type="model">\n   <mesh>\n    <vertices>\n'];
+  const out: string[] = ['<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n  <object id="' + id + '" type="model">\n   <mesh>\n    <vertices>\n'];
   // Joining in blocks keeps million-triangle files from making a million tiny strings at once.
   let block: string[] = [];
   const flush = () => { out.push(block.join('')); block = []; };
@@ -136,19 +138,20 @@ export async function writeProject(objects: ProjectObject[], o: ProjectOptions):
   zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="${REL}">\n <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="${MODEL_REL}"/>\n</Relationships>`);
   const resources: string[] = [], items: string[] = [], rels: string[] = [], config: string[] = [];
   const onPlate: string[][] = Array.from({ length: plates }, () => []);
+  // Mesh ids must differ across the files too: Bambu Studio otherwise gives every object the first one's shape.
   objects.forEach((x, i) => {
-    const id = (i + 1) * 2, part = i + 1, base = mainSlot(x), file = `/3D/Objects/object_${part}.model`;
+    const id = (i + 1) * 2, part = i + 1, own = id - 1, base = mainSlot(x), file = `/3D/Objects/object_${part}.model`;
     const b = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
     const p = x.mesh.positions;
     for (let v = 0; v < p.length; v++) { const k = v % 3; if (p[v] < b[k]) b[k] = p[v]; if (p[v] > b[k + 3]) b[k + 3] = p[v]; }
     const center: [number, number, number] = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2];
-    zip.file(file.slice(1), objectModel(x, base, center));
+    zip.file(file.slice(1), objectModel(x, own, base, center));
     rels.push(` <Relationship Target="${file}" Id="rel-${part}" Type="${MODEL_REL}"/>`);
-    resources.push(`  <object id="${id}" type="model">\n   <components>\n    <component p:path="${file}" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n   </components>\n  </object>`);
+    resources.push(`  <object id="${id}" type="model">\n   <components>\n    <component p:path="${file}" objectid="${own}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n   </components>\n  </object>`);
     const [ox, oy] = plateOrigin(x.plate, plates, o.printer);
     items.push(`  <item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${num(ox + x.x)} ${num(oy + x.y)} ${num(center[2] - b[2])}" printable="1"/>`);
     const faces = x.mesh.indices.length / 3;
-    config.push(`  <object id="${id}">\n    <metadata key="name" value="${xml(x.name)}"/>\n    <metadata key="extruder" value="${base + 1}"/>\n    <metadata face_count="${faces}"/>\n    <part id="1" subtype="normal_part">\n      <metadata key="name" value="${xml(x.name)}"/>\n      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n      <mesh_stat face_count="${faces}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n    </part>\n  </object>`);
+    config.push(`  <object id="${id}">\n    <metadata key="name" value="${xml(x.name)}"/>\n    <metadata key="extruder" value="${base + 1}"/>\n    <metadata face_count="${faces}"/>\n    <part id="${own}" subtype="normal_part">\n      <metadata key="name" value="${xml(x.name)}"/>\n      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n      <mesh_stat face_count="${faces}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n    </part>\n  </object>`);
     onPlate[x.plate].push(`    <model_instance>\n      <metadata key="object_id" value="${id}"/>\n      <metadata key="instance_id" value="0"/>\n      <metadata key="identify_id" value="${100 + i}"/>\n    </model_instance>`);
   });
   zip.file('3D/3dmodel.model', `<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n <metadata name="Application">${t.app}</metadata>\n <metadata name="BambuStudio:3mfVersion">1</metadata>\n <metadata name="Title">${xml(o.title ?? 'Model Garage plan')}</metadata>\n <metadata name="Description">Planned with Model Garage</metadata>\n <resources>\n${resources.join('\n')}\n </resources>\n <build>\n${items.join('\n')}\n </build>\n</model>\n`);

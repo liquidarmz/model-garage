@@ -10,6 +10,7 @@ import type { ConnectorSettings } from './connectors';
 import { layoutOnPlates, rotationBetween } from './orient';
 import { sampleFigure } from './samples';
 import { type ProjectInfo, isProject, packProject, unpackProject } from './project';
+import { type ModelSummary, type PieceView, type PrintPlan, Planner } from './planner';
 import type { PaintSource } from './paintTransfer';
 import { type ExportObject, export3mf } from './export3mf';
 
@@ -69,6 +70,7 @@ export class GeometryEngine {
   private repairs: string[] = [];
   private palette: string[] | null = null;
   private rejoin: RejoinSession | null = null;
+  private planner: Planner | null = null;
   progress: Progress = () => {};
 
   async load(name: string, buffer: ArrayBuffer): Promise<BaseData> {
@@ -241,6 +243,48 @@ export class GeometryEngine {
     });
   }
 
+  /** Read files for planning and see whether their pieces belong together. */
+  async planOpen(files: { name: string; buffer: ArrayBuffer }[]): Promise<ModelSummary> {
+    const items: ModelItem[] = [];
+    for (const f of files) {
+      this.progress(`Reading ${f.name}`);
+      const own = await loadModelItems(f.name, f.buffer);
+      // Loose files usually hold one nameless part each; the file name says more.
+      if (own.length === 1 && files.length > 1) own[0].name = f.name.replace(/\.[^.]+$/, '');
+      items.push(...own);
+    }
+    if (files.length > 1) mergePalettes(items);
+    return this.newPlanner().open(items, files.length === 1 ? files[0].name.replace(/\.[^.]+$/, '') : `${files.length} files`);
+  }
+
+  /** Plan the built-in figure with its back painted, so standing it up means a color change on every layer. */
+  async planSample(): Promise<ModelSummary> {
+    const solid = await sampleFigure(150);
+    const mesh = fromSolid(solid);
+    solid.delete();
+    const p = mesh.positions, idx = mesh.indices;
+    mesh.colors = Uint8Array.from({ length: idx.length / 3 }, (_, t) => (p[idx[t * 3] * 3 + 1] + p[idx[t * 3 + 1] * 3 + 1] + p[idx[t * 3 + 2] * 3 + 1] > 9 ? 1 : 0));
+    return this.newPlanner().open([{ name: 'Sample figure', parts: [mesh], negatives: [], palette: ['#3E6FB0', '#E2B23C'] }], 'Sample figure');
+  }
+
+  async planFor(printer: PrinterProfile): Promise<PrintPlan[]> { return this.needPlanner().plans(printer); }
+
+  async planView(plan: PrintPlan): Promise<PieceView[]> { return this.needPlanner().view(plan); }
+
+  async planExport(plan: PrintPlan, printer: PrinterProfile): Promise<Uint8Array> { return this.needPlanner().export(plan, printer); }
+
+  private newPlanner(): Planner {
+    this.planner?.dispose();
+    this.planner = new Planner();
+    this.planner.progress = (l) => this.progress(l);
+    return this.planner;
+  }
+
+  private needPlanner(): Planner {
+    if (!this.planner) throw new Error('Drop a model first.');
+    return this.planner;
+  }
+
   /** Free everything (closing the model). */
   dispose() {
     this.freeParts();
@@ -303,4 +347,4 @@ function toPartData(p: BuiltPart): PartData {
 }
 
 /** Methods callable across the worker boundary. */
-export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose' | 'cutChoices' | 'finishPlan' | 'saveProject' | 'open' | 'export3mf';
+export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose' | 'cutChoices' | 'finishPlan' | 'saveProject' | 'open' | 'export3mf' | 'planOpen' | 'planSample' | 'planFor' | 'planView' | 'planExport';

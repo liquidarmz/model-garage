@@ -2,9 +2,17 @@ import { useEffect, useState } from 'react';
 import Viewport from './app/Viewport';
 import { useStore } from './app/store';
 import { RejoinPanel } from './app/Rejoin';
+import { PlanScreen } from './app/PlanScreen';
+import { usePlans } from './app/planStore';
 import { TopBar, DropPanel, ChopPanel, ConnectPanel, PaintPanel, PrintPanel, WorkshopPanel } from './app/Panels';
 
 export default function App() {
+  const screen = usePlans((s) => s.screen);
+  return screen === 'plan' ? <PlanScreen /> : <EditScreen />;
+}
+
+/** The hand tools: chop, connect, paint and print step by step. */
+function EditScreen() {
   const step = useStore((s) => s.step);
   const mode = useStore((s) => s.mode);
   const busy = useStore((s) => s.busy);

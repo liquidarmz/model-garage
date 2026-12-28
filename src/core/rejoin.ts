@@ -124,24 +124,25 @@ export class RejoinSession {
     this.wasm = wasm;
   }
 
-  /** Read pieces from one or more files, repairing each one by itself. */
-  async open(items: ModelItem[]): Promise<void> {
+  /** Read pieces from one or more files, repairing each one by itself. `repaired` holds copies already fixed, one per item. */
+  async open(items: ModelItem[], repaired?: Manifold[]): Promise<void> {
     let group = 0, source = 0;
     const lone = items.length === 1 && items[0].parts.length === 1;
     this.palette = items.find((i) => i.palette)?.palette ?? null;
     const total = items.reduce((n, i) => n + i.parts.length, 0);
     let done = 0;
-    for (const item of items) {
+    for (const [n, item] of items.entries()) {
       // One object holding several loose shells: treat each shell as a piece.
       const parts = lone ? splitShells(item.parts[0]).filter((s) => s.indices.length >= 12) : item.parts;
       for (let i = 0; i < parts.length; i++) {
         const name = lone ? `Piece ${i + 1}` : (item.parts.length > 1 && item.partNames?.[i]) || item.name;
-        this.progress(`Repairing ${name}${total > 1 ? ` (${++done} of ${total})` : ''}`);
+        const ready = !lone && parts.length === 1 && parts[i].colors && repaired?.[n];
+        if (!ready) this.progress(`Repairing ${name}${total > 1 ? ` (${++done} of ${total})` : ''}`);
         const mesh = parts[i];
         const colored: TriMesh = { ...mesh, colors: mesh.colors ?? new Uint8Array(mesh.indices.length / 3) };
         let fixed;
         try {
-          fixed = await toSolid(colored, item.negatives);
+          fixed = ready ? { solid: ready.translate([0, 0, 0]), repaired: [] } : await toSolid(colored, item.negatives);
         } catch {
           throw new Error(`"${name}" is too damaged to repair.`);
         }
@@ -561,6 +562,7 @@ export class RejoinSession {
     for (const p of parts) p.delete();
     let mesh = fromSolid(solid);
     solid.delete();
+    this.progress('Clearing old connector holes');
     // Sort the result's shells: real bodies, hidden cavities, hollows worth keeping, and crumbs.
     const shells = shellTriangles(mesh).map((tris) => ({ tris, volume: shellVolume(mesh, tris) }));
     const main = shells.reduce((m, s) => (s.volume > m.volume ? s : m));
@@ -591,6 +593,7 @@ export class RejoinSession {
     if (mesh.colors) blendFiller(mesh);
     solid = solidFromMesh(wasm, mesh);
     if (solid.status() !== 'NoError') throw new Error('The pieces could not be fused into a clean solid.');
+    this.progress('Checking that the seams are solid');
     const weakest = seams.reduce((w, s) => Math.min(w, this.fused(solid, s)), 1);
     return {
       solid,

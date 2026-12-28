@@ -2,9 +2,9 @@ import type { Manifold } from 'manifold-3d';
 import { fromSolid, getKernel, toSolid } from './geometry';
 import type { FileSettings, ModelItem } from './loaders';
 import type { TriMesh, Vec3 } from './mesh';
-import type { PrinterProfile } from './printers';
+import { PRINTERS, type PrinterProfile } from './printers';
 import { type PackItem, type PackResult, pack } from './pack';
-import { type Part, type Pose, bestFit, findPoses, footprint, measure, preparePart, room } from './pose';
+import { type Part, type Pose, bestFit, colorBorder, findPoses, footprint, measure, preparePart, room } from './pose';
 import { type PlateEstimate, type PrintSettings, STANDARD, estimatePlate } from './estimate';
 import { type Rot, UPRIGHT, mulRot, spin, turnPositions } from './layers';
 import { type ProjectObject, writeProject } from './project3mf';
@@ -50,10 +50,8 @@ export interface PrintPlan {
   totals: Totals;
 }
 
-export interface PlanView extends PrintPlan {
-  /** Every piece as it stands, for drawing: part meshes are shared, light copies. */
-  names: string[];
-}
+/** A piece ready to draw: centered on its spot, base at zero. */
+export interface PieceView { name: string; plate: number; x: number; y: number; mesh: TriMesh; slot: number }
 
 export interface ModelSummary {
   name: string;
@@ -87,6 +85,8 @@ export class Planner {
   private wholeSolid: Manifold | null = null;
   private solids: Manifold[] = [];
   private cuts = new Map<string, PartSet | null>();
+  /** Parts with close colors merged, for printers that can't hold them all. */
+  private merged = new Map<string, Part>();
   private made: { plate: number }[] = [];
   private settings: FileSettings = {};
   private print: PrintSettings = STANDARD;
@@ -140,7 +140,7 @@ export class Planner {
     session.progress = this.progress;
     try {
       this.progress('Looking for matching cut faces');
-      await session.open(items);
+      await session.open(items, this.solids);
       const st = session.state();
       // Pieces hang together through joints we can trust: already touching in the file, or a clear match.
       const root = st.pieces.map((_, i) => i);
@@ -171,6 +171,7 @@ export class Planner {
       if (bottom) { up = solid.transform(rotationBetween(bottom, [0, 0, -1]) as never); solid.delete(); }
       const all = main.length === st.pieces.length;
       this.wholeSolid = up;
+      this.progress('Measuring the rejoined model');
       const joined = preparePart(all ? 'Whole model' : 'Joined pieces', up, parts[main[0]]?.slot ?? 0);
       const rest = all ? [] : parts.filter((_, i) => !main.includes(i));
       const extra: string[] = [];
@@ -191,32 +192,33 @@ export class Planner {
   /** Every sensible way to print the model on one printer, unranked. The file's own way comes first. */
   async plans(printer: PrinterProfile): Promise<PrintPlan[]> {
     if (!this.summary) throw new Error('Drop a model first.');
+    const whole = this.whole && this.fitColors(this.whole, printer);
     const out: PrintPlan[] = [];
     const add = (p: PrintPlan | null) => { if (p) out.push(p); };
     this.progress(`${printer.name}: measuring the model as it came`);
     add(this.asMade(printer));
     if (this.summary.locked) return this.explain(out, printer);
-    const files = this.files, single = files.parts.length === 1;
+    const files = this.fitColors(this.files, printer), single = files.parts.length === 1;
     this.progress(`${printer.name}: turning ${single ? 'the model' : 'the pieces'} every way`);
     add(this.arrange(printer, files, 'turned'));
     if (!single) add(this.arrange(printer, files, 'colors'));
-    if (this.whole) {
+    if (whole) {
       this.progress(`${printer.name}: trying it as one piece`);
-      add(this.arrange(printer, this.whole, 'whole'));
+      add(this.arrange(printer, whole, 'whole'));
     }
-    const target = this.whole ?? files;
+    const target = whole ?? files;
     if (!out.some((p) => p.set === target.id && p.scale === 1 && p.plates.length === 1 && p.kind !== 'asis')) {
       this.progress(`${printer.name}: finding the biggest size that fits`);
       add(this.shrink(printer, target));
     }
     const cut = await this.recut(printer);
-    if (cut) add(this.arrange(printer, cut, 'recut'));
+    if (cut) add(this.arrange(printer, this.fitColors(cut, printer), 'recut'));
     return this.explain(out, printer);
   }
 
   /** Exactly the way the file has it, when it fits. */
   private asMade(printer: PrinterProfile): PrintPlan | null {
-    const parts = this.files.parts;
+    const set = this.fitColors(this.files, printer), parts = set.parts;
     const poses: Pose[] = [];
     for (const p of parts) {
       const colors = p.mesh.colors || p.bands ? 2 : 1;
@@ -225,7 +227,7 @@ export class Planner {
       poses.push({ ...m, rot: UPRIGHT, asMade: true, steady: 1, cost: 0 });
     }
     // Keep the file's own plates when each one still fits; otherwise spread the pieces out again.
-    return this.lay(printer, this.files, poses, 'asis', 1, this.made.map((m) => m.plate)) ?? this.lay(printer, this.files, poses, 'asis', 1);
+    return this.lay(printer, set, poses, 'asis', 1, this.made.map((m) => m.plate)) ?? this.lay(printer, set, poses, 'asis', 1);
   }
 
   /** Best stance for every part, then nested onto as few plates as possible. */
@@ -318,6 +320,48 @@ export class Planner {
     return result;
   }
 
+  /** Colors a printer has no nozzle or feeder for join their closest neighbor. */
+  private colorMap(limit: number): number[] | null {
+    const all = this.whole ? [...this.files.parts, ...this.whole.parts] : this.files.parts;
+    const area = new Float64Array(32);
+    for (const p of all) {
+      if (p.mesh.colors) for (const c of p.mesh.colors) area[c]++;
+      else area[p.slot] += p.mesh.indices.length / 3;
+    }
+    const map = this.palette.map((_, i) => i);
+    const live = map.filter((i) => area[i] > 0);
+    if (live.length <= limit) return null;
+    const rgb = this.palette.map((c) => [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16) || 0));
+    // Weighted by how the eye sees red, green and blue.
+    const far = (a: number, b: number) => Math.hypot((rgb[a][0] - rgb[b][0]) * 1.4, (rgb[a][1] - rgb[b][1]) * 2, (rgb[a][2] - rgb[b][2]) * 1.2);
+    while (live.length > limit) {
+      let pick = [0, 1], low = Infinity;
+      for (const a of live) for (const b of live) if (a !== b && area[a] <= area[b] && far(a, b) < low) { low = far(a, b); pick = [a, b]; }
+      const [from, to] = pick;
+      map.forEach((m, i) => { if (m === from) map[i] = to; });
+      area[to] += area[from];
+      live.splice(live.indexOf(from), 1);
+    }
+    return map;
+  }
+
+  private fitColors(set: PartSet, printer: PrinterProfile): PartSet {
+    const limit = COLOR_LIMIT[printer.id], map = this.colorMap(limit);
+    if (!map) return set;
+    return {
+      ...set, parts: set.parts.map((p, i) => {
+        const key = `${set.id}|${i}|${limit}`;
+        let q = this.merged.get(key);
+        if (!q) {
+          const mesh = p.mesh.colors ? { ...p.mesh, colors: p.mesh.colors.map((c) => map[c] ?? c) } : p.mesh;
+          q = { ...p, mesh, slot: map[p.slot] ?? p.slot, border: colorBorder(mesh), seen: new Map() };
+          this.merged.set(key, q);
+        }
+        return q;
+      }),
+    };
+  }
+
   private mask(m: { layers: { colors: Uint32Array } }): number { return m.layers.colors.reduce((a, b) => a | b, 0); }
 
   private items(set: PartSet, poses: { rot: Rot; layers: Pose['layers']; support: Pose['support'] }[], printer: PrinterProfile, colors: number, k: number, grow = 1): { items: PackItem[]; yaws: number[][] } | null {
@@ -359,7 +403,11 @@ export class Planner {
     };
   }
 
-  private parts(set: string): PartSet {
+  private parts(plan: PrintPlan): PartSet {
+    return this.fitColors(this.rawParts(plan.set), PRINTERS.find((p) => p.id === plan.printer)!);
+  }
+
+  private rawParts(set: string): PartSet {
     if (set === 'files') return this.files;
     if (set === 'whole' && this.whole) return this.whole;
     const cut = this.cuts.get(set.slice(4));
@@ -377,7 +425,7 @@ export class Planner {
       kept.push(p);
     }
     for (const p of kept) {
-      const t = p.totals, n = p.pieces.length, set = this.parts(p.set), many = n > 1;
+      const t = p.totals, n = p.pieces.length, set = this.parts(p), many = n > 1;
       const turned = p.pieces.filter((x) => !x.asMade).length;
       const onPlates = t.plates === 1 ? 'one plate' : `${t.plates} plates`;
       const pct = `${Math.round(p.scale * 100)}%`;
@@ -395,8 +443,8 @@ export class Planner {
       if (base && p !== base) {
         const b = base.totals, dh = b.hours - t.hours, dw = b.waste + b.support - t.waste - t.support;
         if (p.scale === 1) {
-          if (dh > 0.25 && dh > b.hours * 0.04) p.why.push(`About ${duration(dh)} faster than the file's own layout.`);
-          else if (dh < -0.25 && -dh > b.hours * 0.04) p.cautions.push(`About ${duration(-dh)} slower than the file's own layout.`);
+          if (dh > 0.25 && dh > b.hours * 0.06) p.why.push(`About ${duration(dh)} faster than the file's own layout.`);
+          else if (dh < -0.25 && -dh > b.hours * 0.06) p.cautions.push(`About ${duration(-dh)} slower than the file's own layout.`);
           if (dw > 5 && dw > 0.08 * (b.waste + b.support)) p.why.push(`Saves about ${Math.round(dw)} g of purge and support.`);
           else if (dw < -5) p.cautions.push(`Uses about ${Math.round(-dw)} g more purge and support.`);
           if (b.swaps - t.swaps > 20) p.why.push(`${(b.swaps - t.swaps).toLocaleString('en-US')} fewer color changes.`);
@@ -408,25 +456,34 @@ export class Planner {
       if (p.scale < 1) p.cautions.push(`Shrinks the model to ${pct}. Thin details and any screw or peg holes shrink too.`);
       const shaky = p.pieces.filter((x) => x.steady < 0.25).length;
       if (shaky) p.cautions.push(`${shaky === 1 && !many ? 'It stands' : `${plural(shaky, 'piece')} stand${shaky === 1 ? 's' : ''}`} tall on a small base. Use a brim.`);
+      const map = this.colorMap(COLOR_LIMIT[printer.id]);
+      if (map) p.cautions.push(`The ${printer.name} can't print ${new Set(this.summary!.pieces.flatMap((x) => x.colors)).size} colors in one project, so the closest shades are merged into ${COLOR_LIMIT[printer.id]}.`);
       const most = Math.max(...p.plates.map((x) => x.slots.length));
       if (most > printer.maxColors) p.cautions.push(`Needs ${most} filaments loaded on one plate; the ${printer.name} holds ${printer.maxColors} with one feeder.`);
     }
     return kept;
   }
 
-  /** The chosen plan as light meshes, one per piece, standing where they print. */
-  view(plan: PrintPlan): { name: string; plate: number; x: number; y: number; mesh: TriMesh; slot: number }[] {
-    const set = this.parts(plan.set);
+  /** The chosen plan as meshes to draw, one per piece, standing where they print. */
+  view(plan: PrintPlan): PieceView[] {
+    const set = this.parts(plan);
     return plan.pieces.map((q) => {
-      const part = set.parts[q.part], src = part.mesh.colors && part.mesh.indices.length < 1_200_000 ? part.mesh : part.mesh.colors ? part.mesh : part.light;
-      return { name: part.name, plate: q.plate, x: q.x, y: q.y, slot: part.slot, mesh: stand(src, q, plan.scale) };
+      const part = set.parts[q.part], mesh = stand(part.mesh.colors ? part.mesh : part.light, q, plan.scale);
+      if (part.bands) {
+        const p = mesh.positions, idx = mesh.indices;
+        mesh.colors = Uint8Array.from({ length: idx.length / 3 }, (_, t) => {
+          const z = (p[idx[t * 3] * 3 + 2] + p[idx[t * 3 + 1] * 3 + 2] + p[idx[t * 3 + 2] * 3 + 2]) / 3;
+          return part.bands!.findLast((b) => b.z <= z + 0.01)?.slot ?? part.slot;
+        });
+      }
+      return { name: part.name, plate: q.plate, x: q.x, y: q.y, mesh, slot: part.slot };
     });
   }
 
   /** Full slicer project for a plan. */
   async export(plan: PrintPlan, printer: PrinterProfile): Promise<Uint8Array> {
     this.progress('Writing the slicer project');
-    const set = this.parts(plan.set);
+    const set = this.parts(plan);
     const objects = plan.pieces.map((q): ProjectObject => {
       const part = set.parts[q.part];
       return { name: part.name, mesh: stand(part.mesh, q, plan.scale), slot: part.slot, plate: q.plate, x: q.x, y: q.y };
@@ -446,6 +503,7 @@ export class Planner {
     this.wholeSolid = null;
     this.whole = null;
     this.cuts.clear();
+    this.merged.clear();
     this.made = [];
     this.summary = null;
     this.files = { id: 'files', parts: [], seams: 0, notes: [] };
@@ -473,9 +531,8 @@ export function looksLikeKit(parts: { volume: number; hull: Float32Array }[]): b
     const same = seen.find((o) => Math.abs(o.v - p.volume) < o.v * 0.002 && o.s.every((x, k) => Math.abs(x - s[k]) < 0.1 + x * 0.002));
     if (same) same.n++; else seen.push({ v: p.volume, s, n: 1 });
   }
-  const copies = seen.reduce((n, o) => n + (o.n > 1 ? o.n : 0), 0);
-  // One matching pair (two arms, two shoes) is normal for a figure.
-  return copies >= 3 || (copies === 2 && parts.length <= 3);
+  // Pairs are normal for a split figure: two arms, two halves of a head.
+  return seen.some((o) => o.n >= 3);
 }
 
 export function duration(hours: number): string {
@@ -500,6 +557,9 @@ export function score(p: PrintPlan, goal: Goal): number {
   }
 }
 
+/** Best first. Estimates are a few percent off, so a near tie goes to the way the file already has it. */
 export function rank(plans: PrintPlan[], goal: Goal): PrintPlan[] {
-  return [...plans].sort((a, b) => score(a, goal) - score(b, goal));
+  const low = Math.min(...plans.map((p) => score(p, goal)));
+  const cost = (p: PrintPlan) => { const s = score(p, goal); return p.kind === 'asis' && s < low * 1.05 ? low - 1e-6 : s; };
+  return [...plans].sort((a, b) => cost(a) - cost(b));
 }

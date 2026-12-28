@@ -1,12 +1,19 @@
 # Model Garage
 
-Drop in a 3D model, let the app suggest where to cut it, add connectors, paint it, and send it to your slicer.
+Drop in any model, whole or already split, and get the best way to print it on your printers.
 
-Model Garage has two modes:
+The app tries every sensible route, on each printer you own, and compares them:
 
-- **Chop Shop** (default): a five-step flow. **Drop** a model, **Chop** it with suggested cut plans, **Connect** the parts, **Paint** them, and **Print** a laid-out 3MF.
-- **Rejoin**: for models that arrive already split. Drop all the pieces at once (or a file that holds them) and get one solid, printable part back.
-- **Workshop**: hands-on tools for manual cuts, turning, scaling and mirroring. More tools are coming.
+- print it as the file has it
+- turn the pieces to a better side and nest them on fewer plates
+- group pieces so plates share filaments
+- put a split model back together and print it whole
+- scale it to the biggest size that fits
+- cut it, with pins, only where the printer needs it
+
+You see hours, grams, waste, color changes, plates and seams for each, with the reasons in plain words. Pick one and download a slicer project: plates, printer profile, filament colors, supports and prime tower are already set.
+
+**Edit by hand** opens the older step-by-step tools: chop, connect, paint, print, rejoin and workshop.
 
 ## Run it
 
@@ -19,7 +26,18 @@ npm run build    # static site in dist/
 
 Everything runs in the browser. Your model file is never uploaded. When you ask Claude for a cut or color plan on the hosted page, pictures of the model and your note are sent to Claude.
 
-## What works today (milestone 1)
+## How the planner works
+
+1. **Read.** Every object in the file, with its plate, its paint (including triangles a slicer brush split into several colors) and its layer height, walls and infill.
+2. **Recognize.** Matching cut faces mean a split model, which is fused back into one body. Three or more identical pieces mean a kit, which is left alone. Colors that change at set heights lock the model exactly as it came.
+3. **Turn.** Each part is tried on its flat sides, square to the axes and leaning, about 50 ways. For painted parts the color changes in every layer are counted too, because that is where the time goes: the same rabbit in four colors took 6 hours with the colors stacked and 24 hours with them side by side.
+4. **Nest.** Real outlines are packed on the plate, with a corner kept for the prime tower and room for two-nozzle printers' reach.
+5. **Estimate.** Hours and grams come from the sliced outline, skin, supports, color changes and purge. The rates in `tuning.ts` were fitted to 37 plates sliced in Bambu Studio 2.9.2 and OrcaSlicer 2.4.2. On those plates hours were off by 6% on average for color prints (22% at worst) and 10% for single-color prints (23% at worst).
+6. **Rank.** By what matters to you: balanced, fastest, least waste, no seams or full size.
+
+Limits: rates are for plain PLA with a 0.4 mm nozzle and the standard profile. Support weight on tall hollow parts tends to come out low. The planner does not check strength.
+
+## Tools for editing by hand
 
 | Step | What it does |
 | --- | --- |
@@ -38,7 +56,7 @@ Everything runs in the browser. Your model file is never uploaded. When you ask 
 
 Pieces keep their paint, or each can get its own filament for a one-piece multicolor print. The result can go straight to Print, or be cut again somewhere better.
 
-Limits: up to 60 pieces; triangles that a slicer brush split into several colors take their main color; surface detail lost in a wide gap is bridged smoothly, not re-sculpted.
+Limits: up to 60 pieces; surface detail lost in a wide gap is bridged smoothly, not re-sculpted.
 
 Undo and redo (Ctrl/Cmd+Z, Shift to redo) cover cuts, connectors and paint. Turning, scaling, mirroring or opening a file starts a fresh history. **Save project** writes a `.garage` file; drop it back in to carry on.
 
@@ -79,6 +97,14 @@ src/core/       geometry kernel, no UI (tested in Node)
   seam.ts         fills seams and leftover connector holes
   bvh.ts          nearest-point and inside tests on a mesh
   mat.ts          rigid moves
+  planner.ts      compares print plans for a printer
+  pose.ts         ways to stand a part, footprints
+  pack.ts         nests footprints on plates
+  layers.ts       per-layer outline, area, colors, supports
+  estimate.ts     hours and grams (rates in tuning.ts)
+  flush.ts        purge volume between two colors
+  paintTree.ts    slicer brush paint inside a triangle
+  project3mf.ts   full slicer projects (settings in templates/)
   smartcut.ts     cut candidates, planner, plan scoring
   localCut.ts     cuts one spot and leaves the rest of the plane alone
   visibility.ts   how much of a seam can be seen
@@ -105,8 +131,6 @@ tests/          Vitest suite
 
 ## Next up
 
-- Prime tower: the slicer re-centers parts, so we point users to its Arrange button; revisit with Bambu plate metadata
-- Write Bambu plate metadata so one file can hold several plates
 - Curved and outline cuts, and learned part detection for organic models
 - Hollowing, wall-thickness check, articulated joints, text/logo emboss
 - Desktop app (Tauri) with send-to-slicer
