@@ -53,7 +53,7 @@ const LEAST = 40;
 /** Parts are often drawn a little into each other so no gap shows; sunk deeper than this is a clash, mm. */
 const SUNK = 1.2;
 /** Share of a piece that may end up inside another. */
-const CLASH = 0.012;
+const CLASH = 0.035;
 
 interface Samples { p: Float32Array; n: Float32Array; count: number; each: number; min: Vec3; max: Vec3; tree: TriTree; zones: Zones; tn: Float32Array }
 
@@ -139,7 +139,8 @@ export class PuzzleSolver {
     }
     if (A.hints?.design && B.hints?.design) {
       const exact = this.slide(a, b);
-      if (exact) return [exact];
+      // A brush of contact at some height proves nothing; a seam covers a fair share of the surface.
+      if (exact && exact.contact > 0.008 * Math.min(this.pts[a].each, this.pts[b].each) * 7000) return [exact];
     }
     // Turns the file suggests: how the maker assembled the pieces, or how they were designed.
     const turns = [A.hints?.assembly && B.hints?.assembly && mulMat(invRigid(A.hints.assembly), B.hints.assembly), A.hints?.design && B.hints?.design ? mulMat(invRigid(A.hints.design), B.hints.design) : IDENTITY].filter((m) => !!m) as Mat4[];
@@ -167,7 +168,7 @@ export class PuzzleSolver {
       // A quick look rules out most of them.
       if (this.measure(a, b, t, 220, 1.2, 220).clash > 0.2) continue;
       const r = this.measure(a, b, t, 900, 1.2, 700);
-      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: r.contact * trust(this.hint(t, turns)) });
+      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: fit(r) * trust(this.hint(t, turns)) });
     }
     const tried: Mat4[] = [];
     for (const { t, value } of rough.sort((x, y) => y.value - x.value)) {
@@ -185,7 +186,7 @@ export class PuzzleSolver {
       if (!m.contact) continue;
       const hint = this.hint(matrix, turns);
       const same = good.find((g) => near(g.matrix, matrix, this.pts[b]));
-      if (same) { if (m.contact > same.contact) Object.assign(same, { matrix, contact: m.contact, hint }); } else good.push({ a, b, matrix, contact: m.contact, hint });
+      if (same) { if (fit(m) > same.contact) Object.assign(same, { matrix, contact: fit(m), hint }); } else good.push({ a, b, matrix, contact: fit(m), hint });
     }
     // Keep a few turns for each spot, so one round socket cannot crowd out the others.
     const kept: Mate[] = [], mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3;
@@ -209,10 +210,14 @@ export class PuzzleSolver {
       if (cup.r < knob.r - 0.4 || cup.r > knob.r * 1.12 + 0.6 || knob.share < (cup.r - knob.r < 0.5 ? 0.15 : 0.4)) continue;
       const add = (turn: Mat4) => {
         const q = mapPoint(turn, y.center);
-        const matrix = mulMat(moveBy(x.center.map((v, k) => v - q[k]) as Vec3), turn), m = this.measure(a, b, matrix);
-        if (m.contact < LEAST || m.clash > allowed(this.hint(matrix, turns))) return false;
-        good.push({ a, b, matrix, contact: m.contact, hint: this.hint(matrix, turns), ball: true });
-        return true;
+        const at = mulMat(moveBy(x.center.map((v, k) => v - q[k]) as Vec3), turn);
+        for (const matrix of [at, this.settle(a, b, at)]) {
+          const m = this.measure(a, b, matrix), hint = this.hint(matrix, turns);
+          if (m.contact < LEAST || m.clash > allowed(hint)) continue;
+          good.push({ a, b, matrix, contact: fit(m), hint, ball: true });
+          return true;
+        }
+        return false;
       };
       if (turns.map(add).some((ok) => ok)) continue;
       const up = turns[turns.length - 1];
@@ -247,7 +252,7 @@ export class PuzzleSolver {
       // Real neighbors need no sideways nudge at all; anything else is luck.
       const moved = [12, 13, 14].map((i) => matrix[i] - base[i]) as Vec3, rise = dot(moved, up);
       const aside = Math.hypot(...moved.map((x, k) => x - up[k] * rise));
-      if (aside < 0.35 && angle(matrix, base) < 0.01 && m.clash < CLASH && m.contact > Math.max(LEAST * 6, best?.contact ?? 0)) best = { a, b, matrix, contact: m.contact, hint: 1, exact: true };
+      if (aside < 0.35 && angle(matrix, base) < 0.01 && m.clash < 0.012 && m.contact > Math.max(LEAST * 6, best?.contact ?? 0)) best = { a, b, matrix, contact: m.contact, hint: 1, exact: true };
     }
     return best;
   }
@@ -354,8 +359,8 @@ export class PuzzleSolver {
               const [a, b] = i < fresh ? [i, fresh] : [fresh, i];
               const r = this.measure(a, b, against(i), 2400, TOUCH, 900);
               // The pair's own fit was already judged when it was found.
-              if (i !== old && r.clash > CLASH * 1.7) ok = false;
-              if (r.contact > LEAST * 0.5) gain += r.contact * (twins[a][b] ? 0.15 : 1);
+              if (i !== old && r.clash > CLASH) ok = false;
+              if (r.contact > LEAST * 0.5) gain += fit(r) * (twins[a][b] ? 0.15 : 1);
             }
             if (!ok) continue;
             const places = s.places.slice();
@@ -372,7 +377,7 @@ export class PuzzleSolver {
     }
     return {
       places: best.places,
-      mates: best.used.map((m) => ({ ...m, sure: m.exact || !mates.some((o) => o !== m && o.a === m.a && o.b === m.b && worth(o) > worth(m) * 0.93) })),
+      mates: best.used.map((m) => ({ ...m, sure: m.exact || m.hint > 0.97 || !mates.some((o) => o !== m && o.a === m.a && o.b === m.b && worth(o) > worth(m) * 0.93) })),
     };
   }
 }
@@ -383,7 +388,9 @@ const worth = (m: Mate) => (m.contact + (m.ball ? 400 : 0)) * trust(m.hint);
 /** Makers turn pieces for printing, but a joint that lines up exactly the way the file has it is no accident. */
 const trust = (hint: number) => 1 + 0.15 * hint + (hint > 0.97 ? 0.5 : 0);
 /** Such joints may also be drawn deeper into each other, like a boot in a trouser leg. */
-const allowed = (hint: number) => (hint > 0.97 ? 0.08 : CLASH);
+const allowed = (hint: number) => (hint > 0.97 ? 0.1 : CLASH);
+/** Mated surface, worth less the more the pieces run into each other. */
+const fit = (m: { contact: number; clash: number }) => m.contact * Math.max(0.1, 1 - 8 * m.clash);
 
 /** Angle between two turns, radians. */
 function angle(m: Mat4, o: Mat4): number {
