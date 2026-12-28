@@ -211,16 +211,21 @@ export class PuzzleSolver {
       if (same) { if (value > same.contact) Object.assign(same, { matrix, contact: value, hint }); } else good.push({ a, b, matrix, contact: value, hint });
     }
     // Close calls between turns need a finer look than the first samples give.
-    for (const g of good.sort((x, y) => worth(y) - worth(x)).slice(0, 14)) {
-      const old = this.measure(a, b, g.matrix);
-      if (!old.contact) continue;
-      let now = this.closer(a, b, g.matrix);
-      for (const reach of [1.2, 0.8, 0.4]) {
-        const next = this.settle(a, b, g.matrix, reach, this.dense(b)), m = this.closer(a, b, next);
-        if (m.contact * (1 - 8 * m.clash) > now.contact * (1 - 8 * now.clash)) { g.matrix = next; now = m; }
+    const close = good.sort((x, y) => worth(y) - worth(x)).slice(0, 10);
+    for (const g of close) if (!this.refine(g)) good.splice(good.indexOf(g), 1);
+    // A peg that almost fits is often in the right hole at the wrong turn.
+    const pegs = close.filter((g) => !g.ball && this.measure(a, b, g.matrix).lock > 0.07).sort((x, y) => worth(y) - worth(x)), spots: Vec3[] = [];
+    if (pegs.length && Math.min(...pegs.map((g) => this.measure(a, b, g.matrix).clash)) > 0.01) for (const peg of pegs) {
+      const p = this.grip(a, b, peg.matrix);
+      if (spots.length > 1 || spots.some((o) => Math.hypot(...o.map((v, k) => v - p[k])) < 10)) continue;
+      spots.push(p);
+      const axes = A.faces.slice(0, 24).filter((f) => Math.abs(dot(f.normal, f.center) - dot(f.normal, p)) < 12 && Math.hypot(...f.center.map((v, k) => v - p[k])) < 25).slice(0, 1);
+      const turned: Mate[] = [];
+      for (const f of axes) for (let k = 1; k < 24; k++) {
+        const matrix = this.settle(a, b, mulMat(turnAbout(f.normal, (k * Math.PI) / 12, p), peg.matrix)), m = this.measure(a, b, matrix);
+        if (m.contact >= LEAST && m.clash < 0.08 && m.lock > 0.05) turned.push({ a, b, matrix, contact: fit(m), hint: this.hint(matrix, turns) * (told ? 1 : 0.9) });
       }
-      if (now.clash > allowed(g.hint)) { good.splice(good.indexOf(g), 1); continue; }
-      g.contact *= (now.contact * Math.max(0.1, 1 - 8 * now.clash)) / (old.contact * Math.max(0.1, 1 - 8 * old.clash));
+      for (const g of turned.sort((x, y) => worth(y) - worth(x)).slice(0, 5)) if (this.refine(g) && !good.some((o) => near(o.matrix, g.matrix, this.pts[b]))) good.push(g);
     }
     // Keep a few turns for each spot, so one round socket cannot crowd out the others.
     const kept: Mate[] = [], mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3;
@@ -250,6 +255,33 @@ export class PuzzleSolver {
     const c = mid.map((v) => v / seen.length) as Vec3, back = invRigid(m), contact = seen.length * step * B.each;
     const face = (i: number, at: Vec3, dir: Vec3) => Math.max(0, ...this.pieces[i].faces.filter((f) => dot(f.normal, dir) > 0.97 && Math.abs(dot(f.normal, at) - dot(f.normal, f.center)) < 1).map((f) => f.area));
     return contact / Math.max(1, contact, face(a, c, n.map((x) => -x) as Vec3), face(b, mapPoint(back, c), mapDir(back, n)));
+  }
+
+  /** Settle a mate with many more points and score it again. False when it turns out to clash. */
+  private refine(g: Mate): boolean {
+    const { a, b } = g, old = this.measure(a, b, g.matrix), value = (m: Fitting) => m.contact * Math.max(0.1, 1 - 8 * m.clash);
+    // Flat and gently curved touches gain nothing from it.
+    if (!old.contact || old.lock < 0.04) return old.clash <= allowed(g.hint);
+    let now = this.closer(a, b, g.matrix);
+    for (const reach of [1.2, 0.8, 0.4]) {
+      const next = this.settle(a, b, g.matrix, reach, this.dense(b)), m = this.closer(a, b, next);
+      if (value(m) > value(now)) { g.matrix = next; now = m; }
+    }
+    g.contact *= value(now) / value(old);
+    return now.clash <= allowed(g.hint);
+  }
+
+  /** Middle of the surface where two pieces touch. */
+  private grip(a: number, b: number, m: Mat4): Vec3 {
+    const A = this.pts[a], B = this.pts[b], sum: Vec3 = [0, 0, 0];
+    let n = 0;
+    for (let i = 0; i < B.count; i += 2) {
+      const q = mapPoint(m, [B.p[i * 3], B.p[i * 3 + 1], B.p[i * 3 + 2]]);
+      if (A.zones.at(q[0], q[1], q[2]) || !A.tree.closest(q[0], q[1], q[2], TOUCH)) continue;
+      n++;
+      for (let k = 0; k < 3; k++) sum[k] += q[k];
+    }
+    return sum.map((v) => v / Math.max(1, n)) as Vec3;
   }
 
   private hint(m: Mat4, turns: Mat4[]): number {
@@ -370,7 +402,7 @@ export class PuzzleSolver {
       const reach = pass < 4 ? near * 2 : near;
       const M = Array.from({ length: 6 }, () => new Array(7).fill(0)), c = mapPoint(m, min.map((v, k) => (v + max[k]) / 2) as Vec3);
       let used = 0;
-      for (let s = 0; s < B.count; s += pass < 4 ? 5 : 2) {
+      for (let s = 0; s < B.count; s += B.count > 9000 ? (pass < 4 ? 11 : 5) : pass < 4 ? 5 : 2) {
         const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
         if ([0, 1, 2].some((k) => q[k] < A.min[k] - reach || q[k] > A.max[k] + reach)) continue;
         const h = A.zones.at(q[0], q[1], q[2]) ? null : A.tree.closest(q[0], q[1], q[2], reach);
