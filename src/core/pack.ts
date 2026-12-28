@@ -24,8 +24,9 @@ const bits = (n: number) => { let c = 0; for (; n; n &= n - 1) c++; return c; };
 
 /** Prime tower room for a plate, mm: [width, depth]. */
 export function towerSize(p: PrinterProfile, colors: number): [number, number] {
-  const wide = p.id === 'bambu-h2c' || p.id === 'bambu-h3c' ? 60 : 35;
-  return [wide + 8, Math.min(60, 14 + 10 * Math.max(1, colors - 1))];
+  // Measured from sliced plates: slicers keep it about square and at least this wide, however few colors there are. The rest is its brim.
+  const side = (p.id === 'bambu-h2c' ? 42 : 34) + 3 * Math.max(0, colors - 4) + 8;
+  return [side, side];
 }
 
 function emptyPlate(p: PrinterProfile, colors: number): Plate {

@@ -29,10 +29,10 @@ Everything runs in the browser. Your model file is never uploaded. When you ask 
 ## How the planner works
 
 1. **Read.** Every object in the file, with its plate, its paint (including triangles a slicer brush split into several colors) and its layer height, walls and infill.
-2. **Recognize.** Matching cut faces mean a split model, which is fused back into one body. Three or more identical pieces mean a kit, which is left alone. Colors that change at set heights lock the model exactly as it came.
+2. **Recognize.** Matching cut faces mean a split model, which is fused back into one body. Files that were each saved at the origin, and so sit inside one another, are spread out first and matched by shape only. Three or more identical pieces mean a kit, which is left alone. Colors that change at set heights lock the model exactly as it came.
 3. **Turn.** Each part is tried on its flat sides, square to the axes and leaning, about 50 ways. For painted parts the color changes in every layer are counted too, because that is where the time goes: the same rabbit in four colors took 6 hours with the colors stacked and 24 hours with them side by side.
 4. **Nest.** Real outlines are packed on the plate, with a corner kept for the prime tower and room for two-nozzle printers' reach.
-5. **Estimate.** Hours and grams come from the sliced outline, skin, supports, color changes and purge. The rates in `tuning.ts` were fitted to 37 plates sliced in Bambu Studio 2.9.2 and OrcaSlicer 2.4.2. On those plates hours were off by 6% on average for color prints (22% at worst) and 10% for single-color prints (23% at worst).
+5. **Estimate.** Hours and grams come from the sliced outline, skin, supports, color changes and purge. The rates in `tuning.ts` were fitted to 37 plates sliced in Bambu Studio 2.9.2 and OrcaSlicer 2.4.2. On those plates hours were off by 6% on average for color prints (23% at worst) and 9% for single-color prints (29% at worst).
 6. **Rank.** By what matters to you: balanced, fastest, least waste, no seams or full size.
 
 Limits: rates are for plain PLA with a 0.4 mm nozzle and the standard profile. Support weight on tall hollow parts tends to come out low. The planner does not check strength.
@@ -123,6 +123,16 @@ tests/          Vitest suite
 ```
 
 ## Tested
+
+Planner exports sliced for real, in Bambu Studio 2.9.2 on Linux, 0.4 mm nozzle, standard profile, same settings for every row of a model. None of these has been printed yet.
+
+| Model | Printer | As it came | Best plan |
+| --- | --- | --- | --- |
+| Large helmet in two halves | H2C | 37.8 h, 878 g | Turned: 26.9 h, 615 g |
+| Mask in four painted pieces, nine colors | H3C | 42.9 h, 987 g, 3 plates | Rejoined: 41.2 h, 927 g, 1 plate, nothing to glue |
+| Phone stand in five parts | P2S | 1.75 h, 70 g | Turned: 1.40 h, 67 g. Rejoined: 1.60 h, 65 g, nothing to glue |
+| Two-color figure in eight parts | P2S | 3.1 h, 70 g, 2 plates | No faster way found: turned is 3.3 h, 76 g on 1 plate |
+| Two stand kits | P2S | 3.1 h and 3.3 h | No real gain, and the app says so |
 
 - Liquid's Gear5 figure (1.45M triangles): loads in about 5 s, plans in about 7 s, cuts with dowels in about 10 s per plan, all off the main thread.
 - A painted mask split in four (1.6M triangles, nine colors): loads in about 12 s, matches with no help in about 12 s, fuses into one sealed part in about 40 s, and gets new cuts for a P2S in about 80 s.

@@ -11,6 +11,8 @@ import { FILLER, type FlatSeam, fillContact, fillFlatSeam, findContact, flatSeam
 const MAX_FLAT_GAP = 5;
 /** Matches scoring below this are not used on their own. */
 const MIN_SCORE = 0.72;
+/** Parts from different files that share more of their volume than this were not placed on purpose. */
+const SUNK = 0.35;
 
 interface Piece {
   name: string;
@@ -18,6 +20,10 @@ interface Piece {
   group: number;
   /** Which part of the file this came from; one part can hold several loose shells. */
   source: number;
+  /** Which dropped file or object it came from. Pieces of one item keep their places relative to each other. */
+  item: number;
+  /** Where it starts out, before any matching. */
+  home: Mat4;
   solid: Manifold;
   mesh: TriMesh;
   volume: number;
@@ -46,6 +52,8 @@ interface Joint {
   area: number;
   at: Vec3;
   axis: Vec3;
+  /** Volume the two pieces share, for parts drawn slightly into each other. */
+  sunk?: number;
   match?: Match;
 }
 
@@ -72,6 +80,8 @@ export interface JointInfo {
   /** How the two pieces came to sit together. */
   how: 'placed' | 'matched' | 'hand';
   sure: boolean;
+  /** Volume the two pieces share where they are drawn into each other, mm3. */
+  sunk: number;
   /** Other turns that fit almost as well. */
   turns: number;
 }
@@ -103,6 +113,8 @@ export interface MergeReport {
   crumbsRemoved: number;
   /** Lowest share of any flat seam that is solid all the way across (1 = fully fused). */
   weakest: number;
+  /** Share of the pieces' volume that vanished because they sat inside one another. Near 0 for a real fit. */
+  overlap: number;
   leftOut: string[];
 }
 
@@ -150,7 +162,7 @@ export class RejoinSession {
         source++;
         // A plate often saves several loose pieces as one object (a pair of horns, say), so each must be free to move.
         const loose = item.parts.length === 1 ? separate(this.wasm, fixed.solid) : [fixed.solid];
-        loose.forEach((s, k) => this.add(loose.length > 1 ? `${name} ${k + 1}` : name, loose.length > 1 ? group++ : group, source, s, k ? [] : fixed.repaired));
+        loose.forEach((s, k) => this.add(loose.length > 1 ? `${name} ${k + 1}` : name, loose.length > 1 ? group++ : group, source, n, s, k ? [] : fixed.repaired));
       }
       group++;
     }
@@ -159,11 +171,11 @@ export class RejoinSession {
     this.solveAll();
   }
 
-  private add(name: string, group: number, source: number, solid: Manifold, notes: string[]) {
+  private add(name: string, group: number, source: number, item: number, solid: Manifold, notes: string[]) {
     const mesh = fromSolid(solid);
     const finder = new FaceFinder(mesh);
     const faces = finder.all(3);
-    this.pieces.push({ name, group, source, solid, mesh, notes, volume: solid.volume(), include: true, matrix: IDENTITY, finder, faces, combined: combineFaces(this.wasm, faces) });
+    this.pieces.push({ name, group, source, item, home: IDENTITY, solid, mesh, notes, volume: solid.volume(), include: true, matrix: IDENTITY, finder, faces, combined: combineFaces(this.wasm, faces) });
   }
 
   dispose() {
@@ -187,7 +199,7 @@ export class RejoinSession {
       })),
       // One entry per pair of pieces, led by its biggest seam.
       joints: this.joints.filter((j) => !this.joints.some((o) => o !== j && o.a === j.a && o.b === j.b && (o.area > j.area || (o.area === j.area && o.id < j.id)))).map((j) => ({
-        id: j.id, a: j.a, b: j.b, flat: !!j.fa, gap: j.gap, area: j.area, at: j.at,
+        id: j.id, a: j.a, b: j.b, flat: !!j.fa, gap: j.gap, area: j.area, sunk: j.sunk ?? 0, at: j.at,
         how: j.match ? (j.match.hand ? 'hand' : 'matched') : 'placed',
         sure: j.match?.sure ?? true, turns: j.match?.fits.length ?? 1,
       })),
@@ -245,7 +257,8 @@ export class RejoinSession {
 
   private solveAll() {
     this.progress('Checking how the pieces fit together');
-    for (const p of this.pieces) p.matrix = IDENTITY;
+    this.spreadOut();
+    for (const p of this.pieces) p.matrix = p.home;
     this.moved = false;
     this.findJoints();
     // Hand-made joints first, then matches found by shape.
@@ -269,11 +282,40 @@ export class RejoinSession {
     const main = this.mainCluster();
     // A loose shell nothing connects to keeps its place next to the rest of its own part.
     this.pieces.forEach((p, i) => {
-      if (main.has(i) || p.matrix !== IDENTITY) return;
+      if (main.has(i) || p.matrix !== p.home) return;
       const kin = this.pieces.find((q, k) => main.has(k) && q.source === p.source);
       if (kin) p.matrix = kin.matrix;
     });
     this.pieces.forEach((p, i) => { p.include = main.has(i) || p.volume > biggest * 0.03; });
+  }
+
+  /**
+   * Loose files are often each saved at the origin, so they sit inside one another.
+   * Touching means nothing then: line them up side by side and go by their shapes.
+   */
+  private spreadOut() {
+    const items = [...new Set(this.pieces.map((p) => p.item))];
+    const biggest = Math.max(...this.pieces.map((p) => p.volume));
+    const total = this.pieces.reduce((sum, p) => sum + p.volume, 0);
+    let shared = 0, clash = false;
+    this.pieces.forEach((p, i) => this.pieces.slice(i + 1).forEach((q) => {
+      if (p.item === q.item || !boxesMeet(p.solid, q.solid, 0)) return;
+      const both = overlapVolume(p.solid, q.solid), small = Math.min(p.volume, q.volume);
+      shared += both;
+      // Assembled parts may sink into each other a little, and a pin drawn inside its body is fine.
+      if (small > biggest * 0.03 && both > small * SUNK) clash = true;
+    }));
+    clash ||= shared > total * 0.04;
+    if (!clash) return;
+    let x = -Infinity;
+    for (const item of items) {
+      const mine = this.pieces.filter((p) => p.item === item);
+      const boxes = mine.map((p) => p.solid.boundingBox());
+      const low = Math.min(...boxes.map((b) => b.min[0])), high = Math.max(...boxes.map((b) => b.max[0]));
+      const shift = x === -Infinity ? 0 : x + 20 - low;
+      for (const p of mine) p.home = shift ? moveBy([shift, 0, 0]) : IDENTITY;
+      x = high + shift;
+    }
   }
 
   private candidates(): Match[] {
@@ -456,12 +498,12 @@ export class RejoinSession {
         const shared = overlapVolume(placed[a], placed[b]);
         const small = Math.min(pa.volume, pb.volume);
         // Files saved with every part at the origin overlap by accident; that is not a joint.
-        if (pa.group !== pb.group && shared > small * 0.1) continue;
+        if (pa.group !== pb.group && shared > small * SUNK) continue;
         const c = this.contact(a, b);
         if (!c && shared < 0.01) continue;
         const box = solidBounds(placed[a]), other = solidBounds(placed[b]);
         const at = [0, 1, 2].map((k) => (Math.max(box.min[k], other.min[k]) + Math.min(box.max[k], other.max[k])) / 2) as Vec3;
-        push({ a, b, gap: c?.gap ?? 0, area: c?.area ?? 0, at, axis: [0, 0, 1], match });
+        push({ a, b, gap: c?.gap ?? 0, area: c?.area ?? 0, at, axis: [0, 0, 1], sunk: shared, match });
       }
     }
     for (const s of placed) s.delete();
@@ -558,7 +600,9 @@ export class RejoinSession {
       }
     }
     this.progress('Fusing into one piece');
+    const total = this.pieces.reduce((sum, p, i) => sum + (use[i] ? p.volume : 0), 0);
     let solid = wasm.Manifold.union(parts);
+    const overlap = Math.max(0, 1 - solid.volume() / total);
     for (const p of parts) p.delete();
     let mesh = fromSolid(solid);
     solid.delete();
@@ -597,7 +641,7 @@ export class RejoinSession {
     const weakest = seams.reduce((w, s) => Math.min(w, this.fused(solid, s)), 1);
     return {
       solid,
-      report: { bodies, gapsClosed, widestGap, cavitiesFilled, hollowsKept, crumbsRemoved, weakest, leftOut: this.pieces.filter((_, i) => !use[i]).map((p) => p.name) },
+      report: { bodies, gapsClosed, widestGap, cavitiesFilled, hollowsKept, crumbsRemoved, weakest, overlap, leftOut: this.pieces.filter((_, i) => !use[i]).map((p) => p.name) },
     };
   }
 

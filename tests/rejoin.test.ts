@@ -42,6 +42,21 @@ describe('rejoin', { timeout: 60_000 }, () => {
     });
   }
 
+  it('does not fuse loose files that all sit at the origin through each other', async () => {
+    const fig = await sampleFigure(200);
+    const built = await buildParts(fig, [cut([0, 0, 1], 75, [0, 0, 75]), cut([0, 0, 1], 141, [0, 0, 141])], null);
+    // Every slicer-ready file is centered and resting on z = 0.
+    const items = built.parts.map((p, i) => {
+      const turned = p.solid.rotate([90 * (i % 3), 0, 0]);
+      const b = turned.boundingBox();
+      return item(p.name, fromSolid(turned.translate([-(b.min[0] + b.max[0]) / 2, -(b.min[1] + b.max[1]) / 2, -b.min[2]])));
+    });
+    const r = await run(items);
+    expect(r.report.bodies).toBe(1);
+    expect(r.report.overlap).toBeLessThan(0.01);
+    expect(Math.abs(r.solid.volume() / fig.volume() - 1)).toBeLessThan(0.002);
+  });
+
   it('bridges lost layers without a groove', async () => {
     const wasm = await getKernel();
     const fig = await sampleFigure(200);

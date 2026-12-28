@@ -148,8 +148,19 @@ export class Planner {
       let seams = 0;
       for (const j of st.joints) {
         if (j.how === 'matched' && !j.sure) continue;
+        // Parts that only brush against each other on the plate are neighbors, not a cut model.
+        if (j.sunk < 5 && j.area < 0.08 * Math.min(st.pieces[j.a].volume, st.pieces[j.b].volume) ** (2 / 3)) continue;
         const a = find(j.a), b = find(j.b);
         if (a !== b) { root[a] = b; seams++; }
+      }
+      // Joints that look right but could go together more than one way are left for the person to glue.
+      const loose = root.map((_, i) => find(i));
+      const top = (i: number): number => (loose[i] === i ? i : (loose[i] = top(loose[i])));
+      let unsure = 0;
+      for (const j of st.joints) {
+        if (j.how !== 'matched' || j.sure) continue;
+        const a = top(j.a), b = top(j.b);
+        if (a !== b) { loose[a] = b; unsure++; }
       }
       const groups = new Map<number, number[]>();
       root.forEach((_, i) => { const r = find(i); groups.set(r, [...(groups.get(r) ?? []), i]); });
@@ -162,7 +173,7 @@ export class Planner {
       }
       st.pieces.forEach((_, i) => { if (!main.includes(i)) session.edit({ kind: 'include', piece: i, on: false }); });
       const { solid, report } = session.merge({ reach: 0.4 });
-      if (report.bodies > 1 || report.weakest < 0.6) {
+      if (report.bodies > 1 || report.weakest < 0.6 || report.overlap > 0.03) {
         solid.delete();
         return { state: 'failed', note: 'The pieces match, but they do not fuse into one solid body. They print separately.', seams };
       }
@@ -177,10 +188,10 @@ export class Planner {
       const extra: string[] = [];
       if (report.gapsClosed) extra.push(`Closed ${plural(report.gapsClosed, 'gap')} up to ${report.widestGap.toFixed(1)} mm wide.`);
       if (report.cavitiesFilled) extra.push(`Filled ${plural(report.cavitiesFilled, 'old connector hole')}.`);
-      this.whole = { id: 'whole', parts: [joined, ...rest], seams: 0, notes: extra };
+      this.whole = { id: 'whole', parts: [joined, ...rest], seams: all ? 0 : seams + unsure - (main.length - 1), notes: extra };
       return {
-        state: all ? 'joined' : 'partly', seams,
-        note: all ? `All ${main.length} pieces fit back together into one solid body.` : `${main.length} of ${st.pieces.length} pieces fit back together. The rest stay separate.`,
+        state: all ? 'joined' : 'partly', seams: all ? seams : seams + unsure,
+        note: all ? `All ${main.length} pieces fit back together into one solid body.` : `${main.length} of ${st.pieces.length} pieces fit back together. ${unsure ? 'The rest could go on more than one way round, so they stay separate.' : 'The rest stay separate.'}`,
       };
     } catch {
       return { state: 'failed', note: 'The pieces could not be put back together cleanly, so they print separately.', seams: 0 };
@@ -436,7 +447,7 @@ export class Planner {
           p.summary = many ? `${turned ? `Turn ${plural(turned, 'piece')} and pack` : 'Pack'} all ${n} onto ${onPlates}.` : turned ? 'Lay it on a better side before printing.' : 'It already stands on its best side.';
           break;
         case 'colors': p.title = 'One plate per color group'; p.summary = `Pieces that share filaments print together, on ${onPlates}.`; break;
-        case 'whole': p.title = 'Rejoin into one piece'; p.summary = `Fuse the pieces and print ${many ? `${n} parts` : 'the model whole'} on ${onPlates}. Nothing to glue.`; break;
+        case 'whole': p.title = many ? 'Rejoin the pieces that fit' : 'Rejoin into one piece'; p.summary = many ? `Fuse what clearly belongs together and print ${n} parts on ${onPlates}.` : `Fuse the pieces and print the model whole on ${onPlates}. Nothing to glue.`; break;
         case 'smaller': p.title = `${p.set === 'whole' ? 'Rejoin and print' : 'Print'} at ${pct}`; p.summary = `The biggest size that fits ${many ? 'everything on one plate' : `the ${printer.name.replace(/^(Bambu Lab|Snapmaker) /, '')} whole`}.`; break;
         case 'recut': p.title = `${p.set !== 'files' && this.whole ? 'Rejoin, then cut' : 'Cut'} into ${set.seams + 1}`; p.summary = `Full size, cut only where the printer needs it, with pins to line it up. ${plural(set.seams, 'seam')} to glue.`; break;
       }
@@ -450,7 +461,7 @@ export class Planner {
           if (b.swaps - t.swaps > 20) p.why.push(`${(b.swaps - t.swaps).toLocaleString('en-US')} fewer color changes.`);
         }
         if (t.plates < b.plates) p.why.push(`${plural(t.plates, 'plate')} instead of ${b.plates}.`);
-        if (t.seams < b.seams) p.why.push(t.seams ? `${t.seams} seams instead of ${b.seams}.` : `No glue: ${plural(b.seams, 'seam')} gone.`);
+        if (t.seams < b.seams) p.why.push(t.seams ? `${plural(t.seams, 'seam')} instead of ${b.seams}.` : `No glue: ${plural(b.seams, 'seam')} gone.`);
       }
       if (p.set === 'whole' || p.kind === 'recut') p.why.push(...set.notes);
       if (p.scale < 1) p.cautions.push(`Shrinks the model to ${pct}. Thin details and any screw or peg holes shrink too.`);

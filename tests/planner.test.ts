@@ -110,6 +110,15 @@ describe('planning', () => {
     q.dispose();
   });
 
+  it('does not fuse unrelated files that sit inside each other', async () => {
+    const p = new Planner();
+    const s = await p.open([item('Cube', box(40, 40, 40)), item('Slab', box(70, 20, 12)), item('Post', box(9, 13, 60))], 'pile');
+    expect(['none', 'failed']).toContain(s.rejoin.state);
+    const plans = await p.plans(printer('bambu-p2s'));
+    expect(plans.every((x) => x.set === 'files')).toBe(true);
+    p.dispose();
+  });
+
   it('cuts or shrinks a model that is too big, and never shrinks for full size', async () => {
     const p = new Planner();
     await p.open([item('Beam', box(400, 60, 40))], 'beam');
