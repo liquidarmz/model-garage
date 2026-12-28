@@ -80,6 +80,8 @@ export function spread(mesh: TriMesh, count: number) {
   return { p, n, count, each, tn: normals };
 }
 
+interface Points { p: Float32Array; n: Float32Array; count: number; each: number; tn: Float32Array }
+
 function sample(mesh: TriMesh, count: number): Samples {
   const { min, max } = computeBounds(mesh.positions);
   return { ...spread(mesh, count), min, max, tree: new TriTree(mesh), zones: new Zones(mesh) };
@@ -91,6 +93,7 @@ export class PuzzleSolver {
   private pieces: PuzzlePiece[];
   private pts: Samples[];
   private balls: Ball[][];
+  private fine: Points[] = [];
   /** Left and right versions of the same part: they match each other by nature, not because they belong together. */
   private twins(a: number, b: number): boolean {
     const A = this.pts[a], B = this.pts[b], size = (s: Samples) => [0, 1, 2].map((k) => s.max[k] - s.min[k]).sort((x, y) => x - y);
@@ -198,6 +201,17 @@ export class PuzzleSolver {
       const same = good.find((g) => near(g.matrix, matrix, this.pts[b]));
       if (same) { if (value > same.contact) Object.assign(same, { matrix, contact: value, hint }); } else good.push({ a, b, matrix, contact: value, hint });
     }
+    // Close calls between turns need a finer look than the first samples give.
+    if (good.length > 1) for (const g of good.sort((x, y) => worth(y) - worth(x)).slice(0, 12)) {
+      const old = this.measure(a, b, g.matrix);
+      if (!old.contact) continue;
+      let now = this.closer(a, b, g.matrix);
+      for (const reach of [1.2, 0.4]) {
+        const next = this.settle(a, b, g.matrix, reach, this.dense(b)), m = this.closer(a, b, next);
+        if (m.contact * (1 - 8 * m.clash) > now.contact * (1 - 8 * now.clash)) { g.matrix = next; now = m; }
+      }
+      g.contact *= (now.contact * Math.max(0.1, 1 - 8 * now.clash)) / (old.contact * Math.max(0.1, 1 - 8 * old.clash));
+    }
     // Keep a few turns for each spot, so one round socket cannot crowd out the others.
     const kept: Mate[] = [], mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3;
     for (const m of good.sort((x, y) => worth(y) - worth(x))) {
@@ -301,8 +315,18 @@ export class PuzzleSolver {
     return r;
   }
 
-  private oneWay(a: number, b: number, m: Mat4, count: number, touch: number) {
-    const A = this.pts[a], B = this.pts[b], step = Math.max(1, Math.floor(B.count / count));
+  /** Many more points on a piece, made when a close call needs them. */
+  private dense(i: number): Points {
+    return (this.fine[i] ??= spread(this.pieces[i].mesh, 50000));
+  }
+
+  private closer(a: number, b: number, m: Mat4): Fitting {
+    const one = this.oneWay(a, b, m, 50000, TOUCH, this.dense(b)), back = this.oneWay(b, a, invRigid(m), 12000, TOUCH, this.dense(a));
+    return { contact: one.contact, clash: Math.max(one.clash, back.clash), lock: one.lock };
+  }
+
+  private oneWay(a: number, b: number, m: Mat4, count: number, touch: number, B: Points = this.pts[b]) {
+    const A = this.pts[a], step = Math.max(1, Math.floor(B.count / count));
     let mated = 0, deep = 0, looked = 0, i = 0, xx = 0, yy = 0, zz = 0, xy = 0, xz = 0, yz = 0;
     for (let s = 0; s < B.count; s += step, i++) {
       const o = s * 3, x = B.p[o], y = B.p[o + 1], z = B.p[o + 2];
@@ -329,12 +353,12 @@ export class PuzzleSolver {
   }
 
   /** Nudge B so its surface rests against A's: pegs center in their sockets, faces meet. */
-  private settle(a: number, b: number, start: Mat4, near = 0.8): Mat4 {
-    const A = this.pts[a], B = this.pts[b], size = Math.max(...B.max.map((v, k) => v - B.min[k])) / 2;
+  private settle(a: number, b: number, start: Mat4, near = 0.8, B: Points = this.pts[b]): Mat4 {
+    const A = this.pts[a], { min, max } = this.pts[b], size = Math.max(...max.map((v, k) => v - min[k])) / 2;
     let m = start;
     for (let pass = 0; pass < 10; pass++) {
       const reach = pass < 4 ? near * 2 : near;
-      const M = Array.from({ length: 6 }, () => new Array(7).fill(0)), c = mapPoint(m, B.min.map((v, k) => (v + B.max[k]) / 2) as Vec3);
+      const M = Array.from({ length: 6 }, () => new Array(7).fill(0)), c = mapPoint(m, min.map((v, k) => (v + max[k]) / 2) as Vec3);
       let used = 0;
       for (let s = 0; s < B.count; s += pass < 4 ? 5 : 2) {
         const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
