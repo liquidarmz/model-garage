@@ -1,6 +1,8 @@
 import JSZip from 'jszip';
 import { type TriMesh, weld, transformMesh } from './mesh';
 import { expandPaint, parsePaintTree, mainState } from './paintTree';
+import { invRigid, mulMat } from './mat';
+import type { PlaceHints } from './puzzle';
 
 export type ModelFormat = 'stl' | 'obj' | 'ply' | '3mf';
 
@@ -303,6 +305,8 @@ export interface ModelItem {
   negatives: TriMesh[];
   /** Volumes that tell the slicer where supports may or must go. */
   guides?: SupportGuide[];
+  /** Clues about where this item belongs in the finished model. */
+  hints?: PlaceHints;
   /** Name of each entry in `parts`, when the file gives one. */
   partNames?: string[];
   /** Filament colors stored with the file. */
@@ -427,6 +431,11 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
       .map((l) => ({ z: Number(attr(l[1], 'top_z')), slot: Number(attr(l[1], 'extruder')) - 1 })).filter((l) => l.z > 0 && l.slot >= 0);
     if (id && list.length) changes.set(+id[1] - 1, list.sort((a, b) => a.z - b.z));
   }
+  // The assembly view keeps how the pieces of a split model belong together.
+  const assembled = new Map<string, number[]>();
+  if (settings) for (const m of (await zip.files[settings].async('string')).matchAll(/<assemble_item\b([^>]*)\/>/g)) {
+    assembled.set(`${attr(m[1], 'object_id')}:${attr(m[1], 'instance_id') ?? 0}`, parse3mfTransform(attr(m[1], 'transform')));
+  }
   let palette: string[] | undefined;
   let fileSettings: FileSettings | undefined;
   const project = Object.keys(zip.files).find((f) => /project_settings\.config$/i.test(f));
@@ -466,6 +475,7 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
     const item: ModelItem = { name: names.get(id) ?? objects.get(`${path}#${id}`)?.name ?? `Object ${items.length + 1}`, parts: [], negatives: [], partNames: [], palette, plate: plates.get(`${id}:${copy}`), settings: fileSettings };
     emit(item, path, id, parse3mfTransform(attr(bm[1], 'transform')), 0, extruders.get(id) ?? 0);
     if (item.plate !== undefined && changes.has(item.plate)) item.bands = [{ z: 0, slot: extruders.get(id) ?? 0 }, ...changes.get(item.plate)!];
+    item.hints = placeHints(parse3mfTransform(attr(bm[1], 'transform')), assembled.get(`${id}:${copy}`));
     if (item.parts.length) items.push(item);
   }
   if (!items.length) {
@@ -476,6 +486,26 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
   if (!items.length) throw new Error('This 3MF has no mesh data');
   dropUnusedFilaments(items);
   return items;
+}
+
+/** Undo the plate layout: back to design coordinates, and on to the assembly view if the file has one. */
+function placeHints(onPlate: number[], assembly?: number[]): PlaceHints | undefined {
+  const plate = rigid(onPlate), home = rigid(assembly);
+  if (!plate) return undefined;
+  const design = invRigid(plate);
+  // An assembly view nobody arranged just repeats the plate.
+  const turned = home && [0, 1, 2, 4, 5, 6, 8, 9, 10].some((i) => Math.abs(home[i] - plate[i]) > 0.02);
+  return { design, assembly: turned ? mulMat(home, design) : undefined };
+}
+
+/** The turn and move in a transform, without its scale; undefined when it mirrors or squashes. */
+function rigid(m?: number[]): number[] | undefined {
+  if (!m) return undefined;
+  const len = [0, 4, 8].map((c) => Math.hypot(m[c], m[c + 1], m[c + 2]));
+  if (Math.min(...len) < 1e-6 || Math.max(...len) / Math.min(...len) > 1.02) return undefined;
+  const r = m.map((v, i) => (i < 12 && i % 4 < 3 ? v / len[i >> 2] : v));
+  const det = r[0] * (r[5] * r[10] - r[6] * r[9]) - r[4] * (r[1] * r[10] - r[2] * r[9]) + r[8] * (r[1] * r[6] - r[2] * r[5]);
+  return det > 0.98 ? r : undefined;
 }
 
 function readSettings(json: string): FileSettings {

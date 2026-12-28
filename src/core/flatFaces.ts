@@ -426,7 +426,8 @@ function nudge(A: FlatFace, B: FlatFace, p: Pose, withGap: boolean): Pose {
   return { x: p.x + x[0], y: p.y + x[1], a: p.a + x[2] / scale, g: withGap ? x[3] : 0 };
 }
 
-function solve(M: number[][]): number[] {
+/** Solve a small linear system given as rows with the right side last. */
+export function solve(M: number[][]): number[] {
   const n = M.length;
   for (let i = 0; i < n; i++) {
     let piv = i;
