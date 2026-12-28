@@ -152,3 +152,36 @@ export class PaintTarget {
     return [...used].sort((a, b) => a - b);
   }
 }
+
+/**
+ * Read a slicer paint code (see `paintCode` in export3mf.ts). A brushed
+ * triangle can be split into smaller ones, stored as a tree; the filament
+ * covering the most area wins. Returns a 0-based slot, or -1 for unpainted.
+ */
+export function readPaintCode(code: string): number {
+  // Nibbles are stored last to first.
+  let at = code.length - 1;
+  const area = new Map<number, number>();
+  const walk = (share: number) => {
+    if (at < 0) return;
+    const n = parseInt(code[at--], 16);
+    const splits = n & 3;
+    if (!splits) {
+      let state = n >> 2;
+      if (state === 3) {
+        state = 3;
+        let more = 15;
+        while (at >= 0 && more === 15) { more = parseInt(code[at--], 16); state += more; }
+      }
+      area.set(state - 1, (area.get(state - 1) ?? 0) + share);
+      return;
+    }
+    // One split makes 2 halves, two make a half and two quarters, three make 4 quarters.
+    const shares = splits === 1 ? [0.5, 0.5] : splits === 2 ? [0.25, 0.25, 0.5] : [0.25, 0.25, 0.25, 0.25];
+    for (const s of shares) walk(share * s);
+  };
+  walk(1);
+  let best = -1, most = -1;
+  for (const [slot, a] of area) if (a > most) { most = a; best = slot; }
+  return best;
+}

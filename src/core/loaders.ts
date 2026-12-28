@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import { type TriMesh, weld, transformMesh } from './mesh';
+import { readPaintCode } from './paint';
 
 export type ModelFormat = 'stl' | 'obj' | 'ply' | '3mf';
 
@@ -244,6 +245,32 @@ function readTriples(xml: string, tag: string, a: string, b: string, c: string):
   return out;
 }
 
+function unescapeXml(s: string): string {
+  return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
+}
+
+/** Slicer paint per triangle (-1 = unpainted), or undefined when nothing is painted. */
+function readPaint(xml: string, count: number): Int8Array | undefined {
+  if (!xml.includes(' paint_color="') && !xml.includes('mmu_segmentation="')) return undefined;
+  const out = new Int8Array(count).fill(-1);
+  const known = new Map<string, number>();
+  let i = xml.indexOf('<triangle '), t = 0;
+  while (i >= 0 && t < count) {
+    const close = xml.indexOf('>', i);
+    if (close < 0) break;
+    const tag = xml.slice(i, close);
+    const code = attr(tag, 'paint_color') ?? attr(tag, 'slic3rpe:mmu_segmentation');
+    if (code) {
+      let slot = known.get(code);
+      if (slot === undefined) known.set(code, (slot = readPaintCode(code)));
+      out[t] = slot;
+    }
+    t++;
+    i = xml.indexOf('<triangle ', close);
+  }
+  return out;
+}
+
 export async function parse3MF(data: ArrayBuffer): Promise<TriMesh> {
   return mergeMeshes(await parse3MFParts(data));
 }
@@ -254,6 +281,10 @@ export interface ModelItem {
   parts: TriMesh[];
   /** Parts the slicer subtracts (negative volumes); modifiers are ignored. */
   negatives: TriMesh[];
+  /** Name of each entry in `parts`, when the file gives one. */
+  partNames?: string[];
+  /** Filament colors stored with the file. */
+  palette?: string[];
 }
 
 export async function parse3MFParts(data: ArrayBuffer): Promise<TriMesh[]> {
@@ -268,7 +299,7 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
   const zip = await JSZip.loadAsync(data);
   const modelFiles = Object.keys(zip.files).filter((f) => f.toLowerCase().endsWith('.model'));
   if (!modelFiles.length) throw new Error('No 3D model found in this 3MF');
-  const objects = new Map<string, Obj3mf & { other: boolean; name?: string }>(); // key: path#id
+  const objects = new Map<string, Obj3mf & { other: boolean; name?: string; paint?: Int8Array }>(); // key: path#id
   const rootFile = modelFiles.find((f) => /(^|\/)3D\/3dmodel\.model$/i.test(f)) ?? modelFiles[0];
   let rootXml = '';
   for (const f of modelFiles) {
@@ -280,10 +311,11 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
     while ((om = objRe.exec(xml))) {
       const id = attr(om[1], 'id')!;
       const body = om[2];
-      const o: Obj3mf & { other: boolean; name?: string } = { components: [], other: attr(om[1], 'type') === 'other', name: attr(om[1], 'name') };
+      const o: Obj3mf & { other: boolean; name?: string; paint?: Int8Array } = { components: [], other: attr(om[1], 'type') === 'other', name: attr(om[1], 'name') };
       const meshM = /<mesh>([\s\S]*?)<\/mesh>/.exec(body);
       if (meshM) {
         o.mesh = { positions: new Float32Array(readTriples(meshM[1], 'vertex', 'x', 'y', 'z')), indices: new Uint32Array(readTriples(meshM[1], 'triangle', 'v1', 'v2', 'v3')) };
+        o.paint = readPaint(meshM[1], o.mesh.indices.length / 3);
       }
       const cRe = /<component\b([^>]*)\/>/g;
       let cm: RegExpExecArray | null;
@@ -300,6 +332,8 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
   // Bambu/Orca keep object names and part roles in model_settings.config.
   const names = new Map<string, string>();
   const negativeParts = new Set<string>();
+  const partNames = new Map<string, string>();
+  const extruders = new Map<string, number>(); // object or part id -> 0-based filament slot
   const settings = Object.keys(zip.files).find((f) => /model_settings\.config$/i.test(f));
   if (settings) {
     const cfg = await zip.files[settings].async('string');
@@ -307,40 +341,75 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
     let m: RegExpExecArray | null;
     while ((m = objRe.exec(cfg))) {
       const name = /<metadata key="name" value="([^"]*)"\/>/.exec(m[2].split('<part')[0]);
-      if (name) names.set(m[1], name[1]);
+      if (name) names.set(m[1], unescapeXml(name[1]));
+      const extruder = (xml: string) => { const e = /<metadata key="extruder" value="(\d+)"\/>/.exec(xml); return e && +e[1] > 0 ? +e[1] - 1 : undefined; };
+      const own = extruder(m[2].split('<part')[0]);
+      if (own !== undefined) extruders.set(m[1], own);
+      const partBlock = /<part id="(\d+)"[^>]*>([\s\S]*?)<\/part>/g;
+      let pb: RegExpExecArray | null;
+      while ((pb = partBlock.exec(m[2]))) {
+        const pn = /<metadata key="name" value="([^"]*)"\/>/.exec(pb[2]);
+        if (pn) partNames.set(pb[1], unescapeXml(pn[1]));
+        const pe = extruder(pb[2]);
+        if (pe !== undefined) extruders.set(pb[1], pe);
+      }
       const partRe = /<part id="(\d+)" subtype="(\w+)"/g;
       let pm: RegExpExecArray | null;
       while ((pm = partRe.exec(m[2]))) if (pm[2] === 'negative_part') negativeParts.add(pm[1]);
     }
   }
+  let palette: string[] | undefined;
+  const project = Object.keys(zip.files).find((f) => /project_settings\.config$/i.test(f));
+  if (project) {
+    const list = /"filament_colou?r"\s*:\s*\[([^\]]*)\]/.exec(await zip.files[project].async('string'));
+    const found = list?.[1].match(/#[0-9a-f]{6}/gi);
+    if (found?.length) palette = found.map((c) => c.toUpperCase());
+  }
+  // Colors only matter when the file uses more than one filament or is painted.
+  const colorful = new Set(extruders.values()).size > 1 || [...objects.values()].some((o) => o.paint);
   const rootPath = '/' + rootFile.replace(/^\//, '');
   const items: ModelItem[] = [];
-  const emit = (item: ModelItem, path: string, id: string, mat: number[], depth: number) => {
+  const emit = (item: ModelItem, path: string, id: string, mat: number[], depth: number, slot: number) => {
     const o = objects.get(`${path}#${id}`);
     if (!o || depth > 16) return;
     if (o.mesh && o.mesh.indices.length) {
       const m = transformMesh(o.mesh, mat);
-      if (!o.other) item.parts.push(m);
+      if (colorful) m.colors = o.paint ? Uint8Array.from(o.paint, (c) => (c < 0 ? slot : c)) : new Uint8Array(m.indices.length / 3).fill(slot);
+      if (!o.other) { item.parts.push(m); item.partNames!.push(partNames.get(id) ?? o.name ?? item.name); }
       else if (negativeParts.has(id) || negativeParts.size === 0) item.negatives.push(m);
     }
-    for (const c of o.components) emit(item, c.path ?? path, c.objectId, mul(mat, c.transform), depth + 1);
+    for (const c of o.components) emit(item, c.path ?? path, c.objectId, mul(mat, c.transform), depth + 1, extruders.get(c.objectId) ?? slot);
   };
   const buildRe = /<item\b([^>]*)\/>/g;
   let bm: RegExpExecArray | null;
   while ((bm = buildRe.exec(rootXml))) {
     const id = attr(bm[1], 'objectid')!;
     const path = attr(bm[1], 'p:path') ?? rootPath;
-    const item: ModelItem = { name: names.get(id) ?? objects.get(`${path}#${id}`)?.name ?? `Object ${items.length + 1}`, parts: [], negatives: [] };
-    emit(item, path, id, parse3mfTransform(attr(bm[1], 'transform')), 0);
+    const item: ModelItem = { name: names.get(id) ?? objects.get(`${path}#${id}`)?.name ?? `Object ${items.length + 1}`, parts: [], negatives: [], partNames: [], palette };
+    emit(item, path, id, parse3mfTransform(attr(bm[1], 'transform')), 0, extruders.get(id) ?? 0);
     if (item.parts.length) items.push(item);
   }
   if (!items.length) {
-    const item: ModelItem = { name: 'Model', parts: [], negatives: [] };
-    for (const key of objects.keys()) { const [p, id] = key.split('#'); emit(item, p, id, IDENTITY, 0); }
+    const item: ModelItem = { name: 'Model', parts: [], negatives: [], partNames: [], palette };
+    for (const key of objects.keys()) { const [p, id] = key.split('#'); emit(item, p, id, IDENTITY, 0, 0); }
     if (item.parts.length) items.push(item);
   }
   if (!items.length) throw new Error('This 3MF has no mesh data');
+  dropUnusedFilaments(items);
   return items;
+}
+
+/** Projects often list filaments no part uses; renumber so only the used ones take up slots. */
+function dropUnusedFilaments(items: ModelItem[]) {
+  const meshes = items.flatMap((i) => i.parts).filter((m) => m.colors);
+  const used = new Set<number>();
+  for (const m of meshes) for (const c of m.colors!) used.add(c);
+  if (!used.size) return;
+  const order = [...used].sort((a, b) => a - b);
+  const slot = new Uint8Array(256);
+  order.forEach((c, i) => { slot[c] = i; });
+  for (const m of meshes) m.colors = m.colors!.map((c) => slot[c]);
+  for (const i of items) if (i.palette) i.palette = order.map((c) => i.palette![c] ?? '#CCCCCC');
 }
 
 /** Load a model file as its printable items (one item for STL/OBJ/PLY). */

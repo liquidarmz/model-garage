@@ -1,5 +1,5 @@
 import type { CrossSection, Manifold } from 'manifold-3d';
-import { type Plane, getKernel, fromSolid, solidBounds, worldToPlane, planeBasis, normalize, cross, sectionAt } from './geometry';
+import { type Plane, getKernel, fromSolid, solidBounds, worldToPlane, planeBasis, normalize, cross, sectionAt, simplified } from './geometry';
 import { type CutSpec, newId } from './pipeline';
 import { cutLocally, regionDistance } from './localCut';
 import { type PrinterProfile, PLATE_MARGIN, fitsPrinterAnyOrientation } from './printers';
@@ -398,7 +398,7 @@ function spread(ranked: Candidate[], gap: number): Candidate[] {
 /** A lighter copy for planning (cuts are applied to the full model later). */
 function lighten(solid: Manifold): { work: Manifold; diag: number } {
   const diag = Math.hypot(...size(solid));
-  return { work: solid.numTri() > 40000 ? solid.simplify(diag * 0.0015) : solid, diag };
+  return { work: solid.numTri() > 40000 ? simplified(solid, diag * 0.0015) : solid, diag };
 }
 
 /** Produce one plan per preset, scored. */

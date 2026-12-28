@@ -2,6 +2,8 @@
 export interface TriMesh {
   positions: Float32Array; // xyz per vertex
   indices: Uint32Array; // 3 per triangle
+  /** Filament slot (0-based) per triangle, when the file came painted. */
+  colors?: Uint8Array;
 }
 
 export type Vec3 = [number, number, number];
@@ -41,7 +43,7 @@ export function boundsCenter(b: Bounds): Vec3 {
  * that collapse. Takes either an unindexed triangle soup (indices omitted) or
  * an indexed mesh.
  */
-export function weld(positions: ArrayLike<number>, indices?: ArrayLike<number>, tolerance = 1e-4): TriMesh {
+export function weld(positions: ArrayLike<number>, indices?: ArrayLike<number>, tolerance = 1e-4, colors?: Uint8Array): TriMesh {
   // Integer-hash tables (open addressing) instead of string keys: ~10x faster on million-triangle meshes.
   const inv = 1 / tolerance;
   const nVerts = positions.length / 3;
@@ -80,6 +82,7 @@ export function weld(positions: ArrayLike<number>, indices?: ArrayLike<number>, 
   const ftable = new Int32Array(fsize).fill(-1);
   const keys = new Uint32Array(nTri * 4); // sorted a, b, c and winding parity
   const tris = new Uint32Array(nTri * 3);
+  const cols = colors ? new Uint8Array(nTri) : undefined;
   let nKept = 0;
   for (let t = 0; t < nTri; t++) {
     const a = remap[at(t * 3)], b = remap[at(t * 3 + 1)], c = remap[at(t * 3 + 2)];
@@ -101,9 +104,10 @@ export function weld(positions: ArrayLike<number>, indices?: ArrayLike<number>, 
     ftable[h] = nKept;
     keys[nKept * 4] = lo; keys[nKept * 4 + 1] = mid; keys[nKept * 4 + 2] = hi; keys[nKept * 4 + 3] = par;
     tris[nKept * 3] = a; tris[nKept * 3 + 1] = b; tris[nKept * 3 + 2] = c;
+    if (cols) cols[nKept] = colors![t];
     nKept++;
   }
-  return { positions: out.slice(0, nOut * 3), indices: tris.slice(0, nKept * 3) };
+  return { positions: out.slice(0, nOut * 3), indices: tris.slice(0, nKept * 3), ...(cols && { colors: cols.slice(0, nKept) }) };
 }
 
 export interface MeshHealth {
@@ -157,7 +161,7 @@ export function flipWinding(m: TriMesh): TriMesh {
     idx[t + 1] = m.indices[t + 2];
     idx[t + 2] = m.indices[t + 1];
   }
-  return { positions: m.positions, indices: idx };
+  return { ...m, indices: idx };
 }
 
 /** Area-weighted per-triangle normals and areas. */
@@ -201,10 +205,82 @@ export function transformMesh(m: TriMesh, mat: ArrayLike<number>): TriMesh {
     mat[0] * (mat[5] * mat[10] - mat[9] * mat[6]) -
     mat[4] * (mat[1] * mat[10] - mat[9] * mat[2]) +
     mat[8] * (mat[1] * mat[6] - mat[5] * mat[2]);
-  const res = { positions: out, indices: m.indices };
+  const res = { ...m, positions: out };
   return det < 0 ? flipWinding(res) : res;
 }
 
 export function translateMesh(m: TriMesh, d: Vec3): TriMesh {
   return transformMesh(m, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, d[0], d[1], d[2], 1]);
+}
+
+/** Neighbor triangle across each edge (edge e runs from corner e to e+1); -1 = open or tangled edge. */
+export function triAdjacency(m: TriMesh): Int32Array {
+  const idx = m.indices, n = idx.length;
+  const nv = m.positions.length / 3;
+  // Bucket half-edges by their lower vertex; buckets are tiny, so matching is a short scan.
+  const start = new Uint32Array(nv + 1);
+  const next = (h: number) => (h % 3 === 2 ? h - 2 : h + 1);
+  for (let h = 0; h < n; h++) start[Math.min(idx[h], idx[next(h)]) + 1]++;
+  for (let v = 0; v < nv; v++) start[v + 1] += start[v];
+  const fill = start.slice(0, nv);
+  const list = new Uint32Array(n);
+  for (let h = 0; h < n; h++) list[fill[Math.min(idx[h], idx[next(h)])]++] = h;
+  const adj = new Int32Array(n).fill(-1);
+  for (let h = 0; h < n; h++) {
+    const a = idx[h], b = idx[next(h)];
+    let found = -1, uses = 0;
+    for (let i = start[Math.min(a, b)]; i < start[Math.min(a, b) + 1]; i++) {
+      const o = list[i];
+      if (o === h) continue;
+      const oa = idx[o], ob = idx[next(o)];
+      if (oa === b && ob === a) { found = o; uses++; } else if (oa === a && ob === b) uses++;
+    }
+    if (uses === 1 && found >= 0) adj[h] = Math.floor(found / 3);
+  }
+  return adj;
+}
+
+/** Triangles of each connected shell. */
+export function shellTriangles(m: TriMesh): number[][] {
+  const nv = m.positions.length / 3;
+  const parent = new Uint32Array(nv).map((_, i) => i);
+  const root = (v: number) => { while (parent[v] !== v) { parent[v] = parent[parent[v]]; v = parent[v]; } return v; };
+  for (let t = 0; t < m.indices.length; t += 3) {
+    const a = root(m.indices[t]);
+    parent[root(m.indices[t + 1])] = a;
+    parent[root(m.indices[t + 2])] = a;
+  }
+  const groups = new Map<number, number[]>();
+  for (let t = 0; t < m.indices.length / 3; t++) {
+    const r = root(m.indices[t * 3]);
+    const g = groups.get(r);
+    if (g) g.push(t); else groups.set(r, [t]);
+  }
+  return [...groups.values()];
+}
+
+/** Split a mesh into its connected shells. */
+export function splitShells(m: TriMesh): TriMesh[] {
+  return shellTriangles(m).map((tris) => pickTriangles(m, tris));
+}
+
+/** A mesh made of only the listed triangles, with unused vertices dropped. */
+export function pickTriangles(m: TriMesh, tris: ArrayLike<number>): TriMesh {
+  const remap = new Map<number, number>();
+  const pos: number[] = [];
+  const indices = new Uint32Array(tris.length * 3);
+  for (let i = 0; i < tris.length; i++) {
+    for (let k = 0; k < 3; k++) {
+      const v = m.indices[tris[i] * 3 + k];
+      let r = remap.get(v);
+      if (r === undefined) {
+        r = pos.length / 3;
+        remap.set(v, r);
+        pos.push(m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2]);
+      }
+      indices[i * 3 + k] = r;
+    }
+  }
+  const colors = m.colors && Uint8Array.from(tris, (t) => m.colors![t]);
+  return { positions: new Float32Array(pos), indices, ...(colors && { colors }) };
 }
