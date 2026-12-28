@@ -57,6 +57,22 @@ describe('rejoin', { timeout: 60_000 }, () => {
     expect(Math.abs(r.solid.volume() / fig.volume() - 1)).toBeLessThan(0.002);
   });
 
+  it('ties on a bit that floats off the model', async () => {
+    const k = await getKernel();
+    const low = k.Manifold.cube([30, 30, 20], true).translate([0, 0, -10]), high = k.Manifold.cube([30, 30, 20], true).translate([0, 0, 10]).add(k.Manifold.sphere(5, 24).translate([0, 0, 26]));
+    const r = await run([item('Low', fromSolid(low)), { ...item('High', fromSolid(high)), parts: high.decompose().map((s) => fromSolid(s)) }]);
+    expect([r.report.tied, r.report.bodies]).toEqual([1, 1]);
+    expect(r.solid.decompose().length).toBe(1);
+  });
+
+  it('leaves out a stray lump that touches nothing', async () => {
+    const k = await getKernel();
+    const low = k.Manifold.cube([30, 30, 20], true).translate([0, 0, -10]), high = k.Manifold.cube([30, 30, 20], true).translate([0, 0, 10]).add(k.Manifold.sphere(2, 24).translate([0, 0, 34]));
+    const r = await run([item('Low', fromSolid(low)), item('High', fromSolid(high))]);
+    expect([r.report.straysDropped, r.report.bodies]).toEqual([1, 1]);
+    expect(r.solid.decompose().length).toBe(1);
+  });
+
   it('bridges lost layers without a groove', async () => {
     const wasm = await getKernel();
     const fig = await sampleFigure(200);

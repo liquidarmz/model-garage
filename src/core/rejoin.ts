@@ -1,5 +1,5 @@
 import type { Manifold, ManifoldToplevel } from 'manifold-3d';
-import { fromSolid, simplified, solidBounds, solidFromMesh, toSolid, dot } from './geometry';
+import { fromSolid, simplified, solidBounds, solidFromMesh, toSolid, cross, dot, normalize } from './geometry';
 import { TriTree } from './bvh';
 import { type FlatFace, type Fit, FaceFinder, combineFaces, fitFaces } from './flatFaces';
 import type { ModelItem } from './loaders';
@@ -121,6 +121,10 @@ export interface MergeReport {
   cavitiesFilled: number;
   hollowsKept: number;
   crumbsRemoved: number;
+  /** Bits that floated just off the model and got a short bridge. */
+  tied: number;
+  /** Small lumps in the file that touched nothing and were left out. */
+  straysDropped: number;
   /** Lowest share of any flat seam that is solid all the way across (1 = fully fused). */
   weakest: number;
   /** Share of the pieces' volume that vanished because they sat inside one another. Near 0 for a real fit. */
@@ -765,6 +769,30 @@ export class RejoinSession {
       for (const s of keep) for (const t of s.tris) tris.push(t);
       mesh = pickTriangles(mesh, tris);
     }
+    // A bit that floats just off the model (makers miss them) would print in thin air: tie it on.
+    let tied = 0, straysDropped = 0;
+    if (bodies > 1) {
+      const all = shellTriangles(mesh), skin = new TriTree(pickTriangles(mesh, all.reduce((m, t) => (shellVolume(mesh, t) > shellVolume(mesh, m) ? t : m)))), ties: Manifold[] = [], strays = new Set<number>();
+      for (const tris of all) {
+        const v = shellVolume(mesh, tris);
+        if (v < 0.01 || v > main.volume * 0.05) continue;
+        const tie = strut(wasm, mesh, tris, v, skin);
+        if (tie) ties.push(tie);
+        // Too far off to bridge: a stray lump in the maker's file, unless it is a whole piece of its own.
+        else if (v < main.volume * 0.01 && !this.pieces.some((p) => Math.abs(p.volume - v) < v * 0.05)) { for (const t of tris) strays.add(t); straysDropped++; }
+      }
+      if (strays.size) {
+        mesh = pickTriangles(mesh, Array.from({ length: mesh.indices.length / 3 }, (_, t) => t).filter((t) => !strays.has(t)));
+        bodies -= straysDropped;
+      }
+      if (ties.length) {
+        const whole = solidFromMesh(wasm, mesh), one = wasm.Manifold.union([whole, ...ties]);
+        mesh = fromSolid(one);
+        tied = ties.length;
+        bodies -= tied;
+        for (const x of [whole, one, ...ties]) x.delete();
+      }
+    }
     // Seam filler takes the color of the surface around it.
     if (mesh.colors) blendFiller(mesh);
     solid = solidFromMesh(wasm, mesh);
@@ -773,7 +801,7 @@ export class RejoinSession {
     const weakest = seams.reduce((w, s) => Math.min(w, this.fused(solid, s)), 1);
     return {
       solid,
-      report: { bodies, gapsClosed, widestGap, cavitiesFilled, hollowsKept, crumbsRemoved, weakest, overlap, leftOut: this.pieces.filter((_, i) => !use[i]).map((p) => p.name) },
+      report: { bodies, gapsClosed, widestGap, cavitiesFilled, hollowsKept, crumbsRemoved, tied, straysDropped, weakest, overlap, leftOut: this.pieces.filter((_, i) => !use[i]).map((p) => p.name) },
     };
   }
 
@@ -830,6 +858,28 @@ function shellVolume(m: TriMesh, tris: number[]): number {
     sum += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
   }
   return sum / 6;
+}
+
+/** A short round bridge from a floating bit to the nearest spot on the main body, or null when it is too far away. */
+function strut(wasm: ManifoldToplevel, m: TriMesh, tris: number[], volume: number, skin: TriTree): Manifold | null {
+  let best: { from: Vec3; to: Vec3; gap: number } | null = null;
+  for (const t of tris) for (let k = 0; k < 3; k++) {
+    const v = m.indices[t * 3 + k] * 3, from: Vec3 = [m.positions[v], m.positions[v + 1], m.positions[v + 2]];
+    const hit = skin.closest(from[0], from[1], from[2], best?.gap ?? 4);
+    if (hit && (!best || hit.dist < best.gap)) best = { from, to: hit.point as Vec3, gap: hit.dist };
+  }
+  if (!best) return null;
+  const r = Math.max(0.8, Math.min(3, Math.cbrt(volume) * 0.25)), mid = best.from.map((x, k) => (x + best!.to[k]) / 2) as Vec3;
+  const way = best.from.map((x, k) => x - best!.to[k]) as Vec3, long = Math.hypot(...way);
+  // Reach into both sides so it holds.
+  const rod = wasm.Manifold.cylinder(long + 2 * r, r, r, 20, true), painted = fromSolid(rod);
+  rod.delete();
+  const plain = solidFromMesh(wasm, { ...painted, colors: new Uint8Array(painted.indices.length / 3).fill(FILLER) });
+  const n = long > 1e-4 ? (way.map((x) => x / long) as Vec3) : ([0, 0, 1] as Vec3);
+  const u = normalize(Math.abs(n[2]) < 0.9 ? cross([0, 0, 1], n) : cross([1, 0, 0], n)), w = cross(n, u);
+  const out = plain.transform([...u, 0, ...w, 0, ...n, 0, ...mid, 1] as never);
+  plain.delete();
+  return out;
 }
 
 function boxesMeet(a: Manifold, b: Manifold, pad: number): boolean {

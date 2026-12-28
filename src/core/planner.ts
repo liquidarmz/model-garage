@@ -195,6 +195,8 @@ export class Planner {
     const extra: string[] = [];
     if (report.gapsClosed) extra.push(`Closed ${plural(report.gapsClosed, 'gap')} up to ${report.widestGap.toFixed(1)} mm wide.`);
     if (report.cavitiesFilled) extra.push(`Filled ${plural(report.cavitiesFilled, 'hidden hole')} inside the joints.`);
+    if (report.straysDropped) extra.push(`Left out ${plural(report.straysDropped, 'loose lump')} in the file that touched nothing.`);
+    if (report.tied) extra.push(`Tied on ${plural(report.tied, 'bit')} that floated in the air.`);
     this.whole = { id: 'whole', parts: [preparePart(this.name, up, 0)], seams: 0, notes: extra };
     this.cuts.clear();
     this.merged.clear();
@@ -208,7 +210,9 @@ export class Planner {
     if (!this.whole) return null;
     const set = this.fitColors(this.whole, printer);
     this.progress(`Fitting it on the ${printer.name}`);
-    const plan = this.arrange(printer, set, 'whole') ?? this.shrink(printer, set);
+    // A figure belongs on its feet: only turn it when that saves a lot or makes it a good deal bigger.
+    const best = this.arrange(printer, set, 'whole') ?? this.shrink(printer, set), stand = this.standing(printer, set);
+    const plan = stand && best && stand.scale >= best.scale * 0.8 && score(stand, 'balanced') < score(best, 'balanced') * 1.3 ? stand : best ?? stand;
     return plan && this.explain([plan], printer)[0];
   }
 
@@ -284,6 +288,22 @@ export class Planner {
       if (p && score(p, 'balanced') < score(best, 'balanced') * 0.98) { best = p; pick[i] = alt; }
     }
     return best;
+  }
+
+  /** The fused model the way it stands in the picture, as big as fits. */
+  private standing(printer: PrinterProfile, set: PartSet): PrintPlan | null {
+    const part = set.parts[0], colors = bits(this.mask(measure(part, UPRIGHT, this.h, 1, true)));
+    const at = (k: number) => {
+      const poses: Pose[] = [{ ...measure(part, UPRIGHT, this.h, k), rot: UPRIGHT, asMade: true, steady: 1, cost: 0 }];
+      return this.lay(printer, set, poses, k < 1 ? 'smaller' : 'whole', k);
+    };
+    let k = Math.min(1, Math.floor(bestFit(part.hull, UPRIGHT, room(printer, colors)).scale * 100) / 100);
+    for (let i = 0; i < 12 && k >= 0.3; i++, k = Math.floor(k * 96) / 100) {
+      if (!this.fits(printer, set, [UPRIGHT], k, colors)) continue;
+      const p = at(k);
+      if (p) return p;
+    }
+    return null;
   }
 
   /** Biggest size at which everything goes on one plate, prime tower included. */
