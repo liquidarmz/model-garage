@@ -136,13 +136,32 @@ describe('planning', () => {
 
   it('leaves models alone whose colors change by height', async () => {
     const p = new Planner();
-    const s = await p.open([item('Badge', box(80, 80, 2), { palette: ['#000000', '#FFFFFF'], bands: [{ z: 0, slot: 0 }, { z: 1.2, slot: 1 }] })], 'badge');
+    const s = await p.open([item('Badge', box(80, 80, 2), { palette: ['#000000', '#FFFFFF'], bands: [{ z: 0, slot: 0 }, { z: 1.2, slot: 1 }], settings: { layerHeight: 0.08, firstLayer: 0.16 } })], 'badge');
     expect(s.locked).toBe(true);
     const plans = await p.plans(printer('bambu-p2s'));
     expect(plans.map((x) => x.kind)).toEqual(['asis']);
     expect(plans[0].totals.swaps).toBe(1);
     const zip = await JSZip.loadAsync(await p.export(plans[0], printer('bambu-p2s')));
     expect(await zip.file('Metadata/custom_gcode_per_layer.xml')!.async('string')).toContain('top_z="1.2"');
+    const set = JSON.parse(await zip.file('Metadata/project_settings.config')!.async('string'));
+    // The layers must land where the file had them, or the colors change at the wrong height.
+    expect([set.layer_height, set.initial_layer_print_height]).toEqual(['0.08', '0.16']);
+    p.dispose();
+  });
+
+  it('keeps support blockers only while the part stands as it came', async () => {
+    const p = new Planner();
+    await p.open([item('Arch', box(60, 30, 40), { guides: [{ role: 'support_blocker', mesh: box(10, 10, 10, [0, 0, 5]) }] })], 'arch');
+    const pr = printer('bambu-p2s'), made = (await p.plans(pr)).find((x) => x.kind === 'asis')!;
+    const back = await loadModelItems('x.3mf', buffer(await p.export(made, pr)));
+    expect(back[0].parts.length).toBe(1);
+    expect(back[0].guides!.map((g) => g.role)).toEqual(['support_blocker']);
+    const low = (m: TriMesh, k: number) => Math.min(...m.positions.filter((_, i) => i % 3 === k));
+    expect(made.pieces[0].yaw).toBe(0);
+    expect(low(back[0].guides![0].mesh, 0) - low(back[0].parts[0], 0)).toBeCloseTo(25, 2);
+    expect(low(back[0].guides![0].mesh, 2) - low(back[0].parts[0], 2)).toBeCloseTo(20, 2);
+    const turned = await loadModelItems('x.3mf', buffer(await p.export({ ...made, pieces: made.pieces.map((x) => ({ ...x, asMade: false })) }, pr)));
+    expect(turned[0].guides).toBeUndefined();
     p.dispose();
   });
 

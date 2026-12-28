@@ -142,7 +142,7 @@ export interface SupportStats {
  * One layer of cells may lean out by one cell, which is a 30 degree slope,
  * the slicer's default support angle.
  */
-export function supportStats(p: Float32Array, idx: Uint32Array, min: Vec3, max: Vec3, cells = 96, wantCell?: number): SupportStats {
+export function supportStats(p: Float32Array, idx: Uint32Array, min: Vec3, max: Vec3, cells = 96, wantCell?: number, blocked: { min: Vec3; max: Vec3 }[] = []): SupportStats {
   const span = Math.max(max[0] - min[0], max[1] - min[1], 1);
   const cell = wantCell ?? Math.max(0.6, span / cells);
   const up = cell / 1.732;
@@ -195,6 +195,10 @@ export function supportStats(p: Float32Array, idx: Uint32Array, min: Vec3, max: 
         let n = 0;
         for (const d of [1, -1, nx, -nx]) if (low[o + c + d] || low[u + c + d] || low[o + flat + c + d]) n++;
         if (n < 3) continue;
+      }
+      if (blocked.length) {
+        const x = ox + (i + 0.5) * cell, y = oy + (j + 0.5) * cell, z = oz + k * up;
+        if (blocked.some((b) => x > b.min[0] && x < b.max[0] && y > b.min[1] && y < b.max[1] && z > b.min[2] - up && z < b.max[2] + up)) continue;
       }
       overhang++;
       let d = k - 1;

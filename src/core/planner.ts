@@ -1,6 +1,6 @@
 import type { Manifold } from 'manifold-3d';
 import { fromSolid, getKernel, toSolid } from './geometry';
-import type { FileSettings, ModelItem } from './loaders';
+import type { FileSettings, ModelItem, SupportGuide } from './loaders';
 import type { TriMesh, Vec3 } from './mesh';
 import { PRINTERS, type PrinterProfile } from './printers';
 import { type PackItem, type PackResult, pack } from './pack';
@@ -112,6 +112,7 @@ export class Planner {
       const { solid, repaired } = await toSolid(it.parts, it.negatives);
       const part = preparePart(it.name, solid, it.parts[0]?.colors?.[0] ?? 0);
       if (it.bands) part.bands = it.bands;
+      if (it.guides) part.guides = it.guides;
       if (repaired.length) notes.push(`${it.name}: ${repaired.join(', ')}.`);
       parts.push(part); sources.push(i);
       this.solids.push(solid);
@@ -238,7 +239,8 @@ export class Planner {
       poses.push({ ...m, rot: UPRIGHT, asMade: true, steady: 1, cost: 0 });
     }
     // Keep the file's own plates when each one still fits; otherwise spread the pieces out again.
-    return this.lay(printer, set, poses, 'asis', 1, this.made.map((m) => m.plate)) ?? this.lay(printer, set, poses, 'asis', 1);
+    const plates = this.made.map((m) => m.plate);
+    return this.lay(printer, set, poses, 'asis', 1, plates, true) ?? this.lay(printer, set, poses, 'asis', 1, plates) ?? this.lay(printer, set, poses, 'asis', 1);
   }
 
   /** Best stance for every part, then nested onto as few plates as possible. */
@@ -375,13 +377,13 @@ export class Planner {
 
   private mask(m: { layers: { colors: Uint32Array } }): number { return m.layers.colors.reduce((a, b) => a | b, 0); }
 
-  private items(set: PartSet, poses: { rot: Rot; layers: Pose['layers']; support: Pose['support'] }[], printer: PrinterProfile, colors: number, k: number, grow = 1): { items: PackItem[]; yaws: number[][] } | null {
+  private items(set: PartSet, poses: { rot: Rot; layers: Pose['layers']; support: Pose['support'] }[], printer: PrinterProfile, colors: number, k: number, grow = 1, still = false): { items: PackItem[]; yaws: number[][] } | null {
     const yaws: number[][] = [], items: PackItem[] = [];
     const space = room(printer, colors);
     for (let i = 0; i < poses.length; i++) {
       const p = set.parts[i], m = poses[i];
       const tight = bestFit(p.hull, m.rot, space.map((v) => v / (k * grow)) as Vec3);
-      const list = [...new Set([tight.yaw, tight.yaw + 90, ...TURNS])];
+      const list = still ? [0] : [...new Set([tight.yaw, tight.yaw + 90, ...TURNS])];
       const turns = list.map((y) => footprint(p, m, m.rot, y, k, grow));
       items.push({ turns, colors: this.mask(m) });
       yaws.push(list);
@@ -396,9 +398,9 @@ export class Planner {
     return !!it && pack(it.items, printer, undefined, true, COLOR_LIMIT[printer.id])?.plates === 1;
   }
 
-  private lay(printer: PrinterProfile, set: PartSet, poses: Pose[], kind: PlanKind, scale: number, groups?: number[]): PrintPlan | null {
+  private lay(printer: PrinterProfile, set: PartSet, poses: Pose[], kind: PlanKind, scale: number, groups?: number[], still = false): PrintPlan | null {
     const colors = bits(poses.reduce((m, p) => m | this.mask(p), 0));
-    const it = this.items(set, poses, printer, colors, scale)!;
+    const it = this.items(set, poses, printer, colors, scale, 1, still)!;
     const r: PackResult | null = pack(it.items, printer, groups, true, COLOR_LIMIT[printer.id]);
     if (!r) return null;
     const pieces = poses.map((p, i): PlacedPiece => ({ part: i, rot: p.rot, yaw: it.yaws[i][r.spots[i].turn], plate: r.spots[i].plate, x: r.spots[i].x, y: r.spots[i].y, steady: p.steady, asMade: p.asMade, size: p.size }));
@@ -465,6 +467,8 @@ export class Planner {
       }
       if (p.set === 'whole' || p.kind === 'recut') p.why.push(...set.notes);
       if (p.scale < 1) p.cautions.push(`Shrinks the model to ${pct}. Thin details and any screw or peg holes shrink too.`);
+      if (p.set === 'files' && p.pieces.some((x) => set.parts[x.part].guides && !(x.asMade && p.scale === 1))) p.cautions.push('The file\'s own support blockers only fit the way it came, so they are left out here. Look over the supports.');
+      if (this.summary?.locked) p.cautions.push('Flat pictures full of fine detail can take up to twice this long. Go by the slicer\'s time.');
       const shaky = p.pieces.filter((x) => x.steady < 0.25).length;
       if (shaky) p.cautions.push(`${shaky === 1 && !many ? 'It stands' : `${plural(shaky, 'piece')} stand${shaky === 1 ? 's' : ''}`} tall on a small base. Use a brim.`);
       const map = this.colorMap(COLOR_LIMIT[printer.id]);
@@ -479,7 +483,7 @@ export class Planner {
   view(plan: PrintPlan): PieceView[] {
     const set = this.parts(plan);
     return plan.pieces.map((q) => {
-      const part = set.parts[q.part], mesh = stand(part.mesh.colors ? part.mesh : part.light, q, plan.scale);
+      const part = set.parts[q.part], { mesh } = stand(part.mesh.colors ? part.mesh : part.light, q, plan.scale);
       if (part.bands) {
         const p = mesh.positions, idx = mesh.indices;
         mesh.colors = Uint8Array.from({ length: idx.length / 3 }, (_, t) => {
@@ -497,7 +501,7 @@ export class Planner {
     const set = this.parts(plan);
     const objects = plan.pieces.map((q): ProjectObject => {
       const part = set.parts[q.part];
-      return { name: part.name, mesh: stand(part.mesh, q, plan.scale), slot: part.slot, plate: q.plate, x: q.x, y: q.y };
+      return { name: part.name, ...stand(part.mesh, q, plan.scale, q.asMade && plan.scale === 1 ? part.guides : undefined), slot: part.slot, plate: q.plate, x: q.x, y: q.y };
     });
     const overhang = plan.pieces.some((q) => measure(set.parts[q.part], q.rot, this.h, plan.scale).support.overhang > 15);
     const layerChanges = plan.plates.map((_, n) => {
@@ -521,11 +525,19 @@ export class Planner {
   }
 }
 
-function stand(m: TriMesh, q: PlacedPiece, scale: number): TriMesh {
-  const t = turnPositions(m.positions, mulRot(spin(q.yaw), q.rot).map((v) => v * scale) as Rot);
+function stand(m: TriMesh, q: PlacedPiece, scale: number, guides?: SupportGuide[]): { mesh: TriMesh; guides?: SupportGuide[] } {
+  const turn = mulRot(spin(q.yaw), q.rot).map((v) => v * scale) as Rot;
+  const t = turnPositions(m.positions, turn);
   const c = [(t.min[0] + t.max[0]) / 2, (t.min[1] + t.max[1]) / 2, t.min[2]];
   for (let i = 0; i < t.p.length; i++) t.p[i] -= c[i % 3];
-  return { positions: t.p, indices: m.indices.slice(), ...(m.colors ? { colors: m.colors.slice() } : {}) };
+  return {
+    mesh: { positions: t.p, indices: m.indices.slice(), ...(m.colors ? { colors: m.colors.slice() } : {}) },
+    guides: guides?.map((g) => {
+      const { p } = turnPositions(g.mesh.positions, turn);
+      for (let i = 0; i < p.length; i++) p[i] -= c[i % 3];
+      return { role: g.role, mesh: { positions: p, indices: g.mesh.indices.slice() } };
+    }),
+  };
 }
 
 function boxOf(hull: Float32Array): Vec3 {

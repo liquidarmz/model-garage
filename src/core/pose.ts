@@ -5,6 +5,7 @@ import { triAdjacency, triangleNormalsAndAreas } from './mesh';
 import { type LayerStats, type Rot, type SupportStats, UPRIGHT, layerStats, mulRot, rotDown, spin, supportStats, turnPositions } from './layers';
 import { type PrintSettings, type Standing, estimatePlate } from './estimate';
 import type { PrinterProfile } from './printers';
+import type { SupportGuide } from './loaders';
 import { CELL, type Footprint } from './pack';
 
 /** A part ready for planning: full mesh, a light copy, and the points of its hull. */
@@ -21,6 +22,8 @@ export interface Part {
   border: number;
   /** Print exactly as the file has it: colors change at set heights, so turning or resizing would ruin them. */
   bands?: { z: number; slot: number }[];
+  /** Support blockers and enforcers from the file; they only make sense while the part stands as it came. */
+  guides?: SupportGuide[];
   /** Measurements already taken, by rotation and scale. */
   seen: Map<string, Standing & { size: Vec3 }>;
 }
@@ -148,7 +151,9 @@ export function measure(part: Part, rot: Rot, h: number, scale = 1, rough = fals
   if (rough) layers = stretched(layers, f, h);
   if (part.bands) layers.colors.forEach((_, k) => { layers.colors[k] = 1 << (part.bands!.findLast((b) => b.z <= (k + 0.5) * h)?.slot ?? part.slot); });
   const l = painted ? turnPositions(part.light.positions, r) : t;
-  const support = supportStats(l.p, part.light.indices, l.min, l.max, rough ? 56 : 96);
+  // Support blockers are nearly always plain boxes, so their extent is close enough.
+  const blocked = rot === UPRIGHT && scale === 1 ? part.guides?.filter((g) => g.role === 'support_blocker').map((g) => turnPositions(g.mesh.positions, r)) : undefined;
+  const support = supportStats(l.p, part.light.indices, l.min, l.max, rough ? 56 : 96, undefined, blocked);
   const out = { layers, support, border: part.border * scale, size: [t.max[0] - t.min[0], t.max[1] - t.min[1], t.max[2] - t.min[2]] as Vec3 };
   part.seen.set(key, out);
   return out;

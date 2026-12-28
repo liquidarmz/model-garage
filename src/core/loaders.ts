@@ -301,6 +301,8 @@ export interface ModelItem {
   parts: TriMesh[];
   /** Parts the slicer subtracts (negative volumes); modifiers are ignored. */
   negatives: TriMesh[];
+  /** Volumes that tell the slicer where supports may or must go. */
+  guides?: SupportGuide[];
   /** Name of each entry in `parts`, when the file gives one. */
   partNames?: string[];
   /** Filament colors stored with the file. */
@@ -313,10 +315,17 @@ export interface ModelItem {
   bands?: { z: number; slot: number }[];
 }
 
+export interface SupportGuide { role: 'support_blocker' | 'support_enforcer'; mesh: TriMesh }
+
 /** Print settings worth carrying over from the project a model came in. */
 export interface FileSettings {
   printer?: string;
   layerHeight?: number;
+  /** Height of the first layer; it sets where every later layer, and so every color change by height, lands. */
+  firstLayer?: number;
+  /** Solid layers at the top and bottom. */
+  top?: number;
+  bottom?: number;
   walls?: number;
   infill?: number;
 }
@@ -367,6 +376,7 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
   // Bambu/Orca keep object names and part roles in model_settings.config.
   const names = new Map<string, string>();
   const negativeParts = new Set<string>();
+  const guideParts = new Map<string, SupportGuide['role']>();
   const partNames = new Map<string, string>();
   const extruders = new Map<string, number>(); // object or part id -> 0-based filament slot
   const settings = Object.keys(zip.files).find((f) => /model_settings\.config$/i.test(f));
@@ -390,7 +400,10 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
       }
       const partRe = /<part id="(\d+)" subtype="(\w+)"/g;
       let pm: RegExpExecArray | null;
-      while ((pm = partRe.exec(m[2]))) if (pm[2] === 'negative_part') negativeParts.add(pm[1]);
+      while ((pm = partRe.exec(m[2]))) {
+        if (pm[2] === 'negative_part') negativeParts.add(pm[1]);
+        else if (pm[2] === 'support_blocker' || pm[2] === 'support_enforcer') guideParts.set(pm[1], pm[2]);
+      }
     }
   }
   // Which plate each object sits on (an object used twice keeps one entry per copy).
@@ -435,8 +448,9 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
       const m = transformMesh(o.mesh, mat);
       if (colorful) m.colors = o.paint ? Uint8Array.from(o.paint, (c) => (c < 0 ? slot : c)) : new Uint8Array(m.indices.length / 3).fill(slot);
       if (!o.other) { item.parts.push(m); item.partNames!.push(partNames.get(id) ?? o.name ?? item.name); }
-      // Without a settings file the role is unknown, and a cut-out is the likeliest. Support blockers and modifiers are never part of the shape.
+      // Without a settings file the role is unknown, and a cut-out is the likeliest. Support guides and modifiers are never part of the shape.
       else if (negativeParts.has(id) || !settings) item.negatives.push(m);
+      else if (guideParts.has(id)) (item.guides ??= []).push({ role: guideParts.get(id)!, mesh: m });
     }
     for (const c of o.components) emit(item, c.path ?? path, c.objectId, mul(mat, c.transform), depth + 1, extruders.get(c.objectId) ?? slot);
   };
@@ -467,7 +481,7 @@ export async function parse3MFItems(data: ArrayBuffer): Promise<ModelItem[]> {
 function readSettings(json: string): FileSettings {
   const value = (key: string) => new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`).exec(json)?.[1];
   const num = (key: string) => { const v = parseFloat(value(key) ?? ''); return Number.isFinite(v) ? v : undefined; };
-  return { printer: value('printer_model'), layerHeight: num('layer_height'), walls: num('wall_loops'), infill: num('sparse_infill_density') };
+  return { printer: value('printer_model'), layerHeight: num('layer_height'), firstLayer: num('initial_layer_print_height'), top: num('top_shell_layers'), bottom: num('bottom_shell_layers'), walls: num('wall_loops'), infill: num('sparse_infill_density') };
 }
 
 /** Projects often list filaments no part uses; renumber so only the used ones take up slots. */

@@ -3,12 +3,14 @@ import type { TriMesh } from './mesh';
 import { export3mf, paintCode } from './export3mf';
 import { type PrinterProfile, plateOrigin } from './printers';
 import { flushVolume } from './flush';
-import type { FileSettings } from './loaders';
+import type { FileSettings, SupportGuide } from './loaders';
 
 export interface ProjectObject {
   name: string;
   /** Turned the way it should print. Colors are filament slots per triangle. */
   mesh: TriMesh;
+  /** Support blockers and enforcers, placed around the mesh. */
+  guides?: SupportGuide[];
   /** Filament for the whole object when the mesh has no colors. */
   slot?: number;
   plate: number;
@@ -82,6 +84,12 @@ export function projectSettings(t: Template, o: ProjectOptions, plates: number):
   // The slicer's own profile is tuned for its layer height, so only carry over heights a 0.4 mm nozzle can print.
   const keep = o.keep ?? {};
   if (keep.layerHeight && keep.layerHeight >= 0.08 && keep.layerHeight <= 0.28) set('layer_height', num(keep.layerHeight));
+  // Colors that change by height only stay right when the layers fall exactly where the file had them.
+  if (o.layerChanges?.some((l) => l?.length)) {
+    if (keep.firstLayer && keep.firstLayer >= 0.08 && keep.firstLayer <= 0.32) set('initial_layer_print_height', num(keep.firstLayer));
+    if (keep.top !== undefined) set('top_shell_layers', String(Math.round(keep.top)));
+    if (keep.bottom !== undefined) set('bottom_shell_layers', String(Math.round(keep.bottom)));
+  }
   if (keep.walls) set('wall_loops', String(Math.round(keep.walls)));
   if (keep.infill !== undefined) set('sparse_infill_density', `${num(keep.infill)}%`);
   // Slicers refuse grid and most other patterns at 100% infill.
@@ -93,23 +101,27 @@ export function projectSettings(t: Template, o: ProjectOptions, plates: number):
   return s;
 }
 
-function objectModel(o: ProjectObject, id: number, base: number, center: [number, number, number]): string {
-  const p = o.mesh.positions, idx = o.mesh.indices, c = o.mesh.colors;
-  const out: string[] = ['<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n  <object id="' + id + '" type="model">\n   <mesh>\n    <vertices>\n'];
+function objectModel(meshes: { mesh: TriMesh; id: number; role?: string }[], base: number, center: [number, number, number]): string {
+  const out: string[] = ['<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n'];
   // Joining in blocks keeps million-triangle files from making a million tiny strings at once.
   let block: string[] = [];
   const flush = () => { out.push(block.join('')); block = []; };
-  for (let v = 0; v < p.length; v += 3) {
-    block.push(`     <vertex x="${num(p[v] - center[0])}" y="${num(p[v + 1] - center[1])}" z="${num(p[v + 2] - center[2])}"/>\n`);
-    if (block.length > 20000) flush();
+  for (const { mesh, id, role } of meshes) {
+    const p = mesh.positions, idx = mesh.indices, c = mesh.colors;
+    block.push(`  <object id="${id}" type="${role ? 'other' : 'model'}">\n   <mesh>\n    <vertices>\n`);
+    for (let v = 0; v < p.length; v += 3) {
+      block.push(`     <vertex x="${num(p[v] - center[0])}" y="${num(p[v + 1] - center[1])}" z="${num(p[v + 2] - center[2])}"/>\n`);
+      if (block.length > 20000) flush();
+    }
+    block.push('    </vertices>\n    <triangles>\n');
+    for (let t = 0; t < idx.length; t += 3) {
+      const slot = c ? c[t / 3] : base;
+      block.push(`     <triangle v1="${idx[t]}" v2="${idx[t + 1]}" v3="${idx[t + 2]}"${slot === base ? '' : ` paint_color="${paintCode(slot)}"`}/>\n`);
+      if (block.length > 20000) flush();
+    }
+    block.push('    </triangles>\n   </mesh>\n  </object>\n');
   }
-  block.push('    </vertices>\n    <triangles>\n');
-  for (let t = 0; t < idx.length; t += 3) {
-    const slot = c ? c[t / 3] : base;
-    block.push(`     <triangle v1="${idx[t]}" v2="${idx[t + 1]}" v3="${idx[t + 2]}"${slot === base ? '' : ` paint_color="${paintCode(slot)}"`}/>\n`);
-    if (block.length > 20000) flush();
-  }
-  block.push('    </triangles>\n   </mesh>\n  </object>\n </resources>\n <build/>\n</model>\n');
+  block.push(' </resources>\n <build/>\n</model>\n');
   flush();
   return out.join('');
 }
@@ -137,6 +149,7 @@ export async function writeProject(objects: ProjectObject[], o: ProjectOptions):
   zip.file('[Content_Types].xml', '<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n <Default Extension="png" ContentType="image/png"/>\n</Types>');
   zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="${REL}">\n <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="${MODEL_REL}"/>\n</Relationships>`);
   const resources: string[] = [], items: string[] = [], rels: string[] = [], config: string[] = [];
+  let spare = objects.length * 2;
   const onPlate: string[][] = Array.from({ length: plates }, () => []);
   // Mesh ids must differ across the files too: Bambu Studio otherwise gives every object the first one's shape.
   objects.forEach((x, i) => {
@@ -145,13 +158,16 @@ export async function writeProject(objects: ProjectObject[], o: ProjectOptions):
     const p = x.mesh.positions;
     for (let v = 0; v < p.length; v++) { const k = v % 3; if (p[v] < b[k]) b[k] = p[v]; if (p[v] > b[k + 3]) b[k + 3] = p[v]; }
     const center: [number, number, number] = [(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2];
-    zip.file(file.slice(1), objectModel(x, own, base, center));
+    const guides = (x.guides ?? []).map((g) => ({ ...g, id: ++spare }));
+    zip.file(file.slice(1), objectModel([{ mesh: x.mesh, id: own }, ...guides], base, center));
     rels.push(` <Relationship Target="${file}" Id="rel-${part}" Type="${MODEL_REL}"/>`);
-    resources.push(`  <object id="${id}" type="model">\n   <components>\n    <component p:path="${file}" objectid="${own}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n   </components>\n  </object>`);
+    const component = (n: number) => `    <component p:path="${file}" objectid="${n}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n`;
+    resources.push(`  <object id="${id}" type="model">\n   <components>\n${[own, ...guides.map((g) => g.id)].map(component).join('')}   </components>\n  </object>`);
     const [ox, oy] = plateOrigin(x.plate, plates, o.printer);
     items.push(`  <item objectid="${id}" transform="1 0 0 0 1 0 0 0 1 ${num(ox + x.x)} ${num(oy + x.y)} ${num(center[2] - b[2])}" printable="1"/>`);
     const faces = x.mesh.indices.length / 3;
-    config.push(`  <object id="${id}">\n    <metadata key="name" value="${xml(x.name)}"/>\n    <metadata key="extruder" value="${base + 1}"/>\n    <metadata face_count="${faces}"/>\n    <part id="${own}" subtype="normal_part">\n      <metadata key="name" value="${xml(x.name)}"/>\n      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n      <mesh_stat face_count="${faces}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n    </part>\n  </object>`);
+    const partConfig = (n: number, role: string, name: string, count: number) => `    <part id="${n}" subtype="${role}">\n      <metadata key="name" value="${xml(name)}"/>\n      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n      <mesh_stat face_count="${count}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n    </part>\n`;
+    config.push(`  <object id="${id}">\n    <metadata key="name" value="${xml(x.name)}"/>\n    <metadata key="extruder" value="${base + 1}"/>\n    <metadata face_count="${faces}"/>\n${partConfig(own, 'normal_part', x.name, faces)}${guides.map((g) => partConfig(g.id, g.role, g.role.replace('_', ' '), g.mesh.indices.length / 3)).join('')}  </object>`);
     onPlate[x.plate].push(`    <model_instance>\n      <metadata key="object_id" value="${id}"/>\n      <metadata key="instance_id" value="0"/>\n      <metadata key="identify_id" value="${100 + i}"/>\n    </model_instance>`);
   });
   zip.file('3D/3dmodel.model', `<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">\n <metadata name="Application">${t.app}</metadata>\n <metadata name="BambuStudio:3mfVersion">1</metadata>\n <metadata name="Title">${xml(o.title ?? 'Model Garage plan')}</metadata>\n <metadata name="Description">Planned with Model Garage</metadata>\n <resources>\n${resources.join('\n')}\n </resources>\n <build>\n${items.join('\n')}\n </build>\n</model>\n`);
