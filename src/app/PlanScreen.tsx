@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Canvas, useThree } from '@react-three/fiber';
 import { Grid, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
+import { AssemblePanel, AssembleView } from './Assemble';
 import { usePlans } from './planStore';
 import { useStore } from './store';
 import { useColoredGeometry } from './coloredGeometry';
@@ -14,6 +15,7 @@ const about = (hours: number) => duration(hours >= 3 ? Math.round(hours * 4) / 4
 
 export function PlanScreen() {
   const summary = usePlans((s) => s.summary);
+  const stage = usePlans((s) => s.stage);
   const busy = usePlans((s) => s.busy);
   const error = usePlans((s) => s.error);
   const dismiss = usePlans((s) => s.dismiss);
@@ -50,12 +52,12 @@ export function PlanScreen() {
       </header>
       <main className="main">
         <section className="view">
-          {summary ? <PlanView /> : <Welcome quiet={!!busy} />}
+          {!summary ? <Welcome quiet={!!busy} /> : stage === 'puzzle' ? <AssembleView /> : <PlanView />}
           {busy && <div className="busy" role="status"><span className="spinner" />{busy}…</div>}
           {error && <button className="toast err" onClick={dismiss}>{error}<small>Click to close</small></button>}
-          {dragging && <div className="dropzone">Drop to plan the print</div>}
+          {dragging && <div className="dropzone">Drop to open</div>}
         </section>
-        {summary && <aside className="panel plan-panel"><PlanPanel /></aside>}
+        {summary && <aside className="panel plan-panel">{stage === 'puzzle' ? <AssemblePanel /> : <PrintPanel />}</aside>}
       </main>
     </div>
   );
@@ -85,104 +87,99 @@ function Welcome({ quiet }: { quiet: boolean }) {
   const sample = usePlans((s) => s.sample);
   return (
     <div className="welcome">
-      <h1>Drop in a model. Get the best way to print it.</h1>
-      <p>Whole or in pieces, painted or plain. It tries rejoining, turning, nesting, resizing and cutting on each of your printers, then hands you a project that is ready to slice.</p>
-      {!quiet && (
-        <div className="welcome-actions">
-          <OpenButton className="primary big" label="Choose files" />
-          <button className="ghost big" onClick={() => void sample()}>Try a sample</button>
-        </div>
-      )}
-      <small>STL, OBJ, PLY or 3MF. Drop all the files of a split model together.</small>
-      <PrinterPicker />
+      <h1>Got a model in pieces? Print it whole.</h1>
+      <p>Drop in a mask or figure that was split for printing. The pieces are matched up like a puzzle, joined into one solid model with its colors, and set up for your printer.</p>
+      {!quiet && <div className="welcome-actions"><OpenButton className="primary big" label="Choose files" /><button className="ghost big" onClick={() => void sample()}>Try a sample</button></div>}
+      <small>3MF, STL, OBJ or PLY. If the pieces are separate files, drop them all together.</small>
     </div>
   );
 }
 
-function PrinterPicker() {
-  const owned = usePlans((s) => s.owned);
-  const toggle = usePlans((s) => s.toggleOwned);
-  return (
-    <fieldset className="owned">
-      <legend>Your printers</legend>
-      {PRINTERS.map((p) => (
-        <label key={p.id}><input type="checkbox" checked={owned.includes(p.id)} onChange={() => toggle(p.id)} />{short(p)}</label>
-      ))}
-    </fieldset>
-  );
-}
-
-function PlanPanel() {
-  const { summary, goal, setGoal, printer, plans, picked, comparing, download, saved, busy, owned, setPrinter } = usePlans();
-  const [choosing, setChoosing] = useState(false);
+function PrintPanel() {
+  const { summary, puzzle, report, apart, printer, whole, plans, goal, setGoal, picked, view, busy, saved, setPrinter, compare, back, download, forcePuzzle } = usePlans();
   const list = useMemo(() => rank(plans[printer] ?? [], goal), [plans, printer, goal]);
   if (!summary) return null;
   const p = PRINTERS.find((x) => x.id === printer)!;
-  const n = summary.pieces.length, colors = new Set(summary.pieces.flatMap((x) => x.colors)).size;
-  const done = !!plans[printer];
+  const plan = view?.plan, one = !!plan && plan.set === 'whole' && plan.pieces.length === 1;
+  const size = plan?.pieces[0]?.size.map((v) => Math.round(v * (plan.pieces.length === 1 ? 1 : 0)));
+  const state = summary.rejoin.state, tooBig = !!report && !apart && whole[printer] === null;
   return (
     <div className="panel-body">
       <div>
         <h2>{summary.name}</h2>
-        <p className="muted">{n === 1 ? 'One piece' : `${n} pieces`}, {colors === 1 ? 'one color' : `${colors} colors`}{summary.madeFor ? `. Made for the ${summary.madeFor}.` : '.'}</p>
         <p className="muted">{summary.rejoin.note}</p>
       </div>
+      {puzzle && <button className="linkish" disabled={!!busy} onClick={back}>Back to the pieces</button>}
+      {!puzzle && (state === 'none' || state === 'kit') && <button className="ghost" disabled={!!busy} onClick={() => void forcePuzzle()}>Try to put it together anyway</button>}
 
-      <div className="printer-tabs" role="tablist" aria-label="Printer">
-        {PRINTERS.filter((x) => owned.includes(x.id)).map((x) => {
-          const top = plans[x.id] && rank(plans[x.id], goal)[0];
-          return (
-            <button key={x.id} role="tab" aria-selected={x.id === printer} className={x.id === printer ? 'on' : ''} onClick={() => setPrinter(x.id)}>
-              <b>{short(x)}</b>
-              <small>{top ? about(top.totals.hours) : plans[x.id] ? 'No fit' : '…'}</small>
-            </button>
-          );
-        })}
-      </div>
-      <button className="linkish" onClick={() => setChoosing(!choosing)}>{choosing ? 'Done' : 'Choose your printers'}</button>
-      {choosing && <PrinterPicker />}
+      <label className="field">Printer
+        <select value={printer} disabled={!!busy} onChange={(e) => void setPrinter(e.target.value)}>
+          {PRINTERS.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}
+        </select>
+      </label>
 
-      <div className="goal-chips" role="group" aria-label="What matters most">
-        {GOALS.map((g) => <button key={g.id} title={g.blurb} aria-pressed={goal === g.id} className={goal === g.id ? 'on' : ''} onClick={() => setGoal(g.id)}>{g.label}</button>)}
-      </div>
-
-      {done && !list.length && <p className="badge warn">Nothing worked on the {p.name}, even cut or scaled down. Try another printer.</p>}
-      {list.map((plan, i) => <PlanCard key={plan.id} plan={plan} best={i === 0} open={plan.id === picked} />)}
-
-      {picked && (
-        <>
-          <button className="primary big wide" disabled={!!busy} onClick={() => void download()}>Download for {p.slicer}</button>
-          {saved && <p className="badge ok">Saved {saved}. Open it in {p.slicer} as a project, check the plates and slice.</p>}
-          <p className="hint">Times and grams are estimates for plain PLA with the printer's standard profile. The slicer has the final word.</p>
-        </>
+      {plan && (
+        <div className="card">
+          <div className="card-title">{one ? (plan.scale < 1 ? `One piece at ${Math.round(plan.scale * 100)}% size` : 'One piece, full size') : plan.title}</div>
+          <p className="muted">{one && plan.scale < 1 ? `Full size does not fit the ${short(p)} in one piece, so this is the biggest that does.` : one ? 'Nothing to glue.' : plan.summary}</p>
+          <Facts plan={plan} />
+          {one && size && <p className="hint">{size.join(' x ')} mm as it stands on the plate.</p>}
+          <Notes plan={plan} />
+        </div>
       )}
-      {comparing && <p className="hint" role="status">{comparing}…</p>}
+      {tooBig && <p className="badge warn">It does not fit the {short(p)} in one piece, even scaled down.</p>}
+      {!plan && !busy && plans[printer] && !list.length && <p className="badge warn">Nothing worked on the {p.name}. Try another printer.</p>}
+
+      {plan && <button className="primary big wide" disabled={!!busy} onClick={() => void download()}>Download for {p.slicer}</button>}
+      {saved && <p className="badge ok">Saved {saved}. Open it in {p.slicer} as a project, look it over and slice.</p>}
+      {plan && <p className="hint">Time and grams are estimates. The slicer has the final word.</p>}
+
+      {plans[printer] ? (
+        <details className="other-ways">
+          <summary>Other ways to print it ({list.length})</summary>
+          <div className="goal-chips" role="group" aria-label="What matters most">
+            {GOALS.map((g) => <button key={g.id} title={g.blurb} aria-pressed={goal === g.id} className={goal === g.id ? 'on' : ''} onClick={() => setGoal(g.id)}>{g.label}</button>)}
+          </div>
+          {list.map((x, i) => <PlanCard key={x.id} plan={x} best={i === 0} open={x.id === picked} />)}
+        </details>
+      ) : <button className="linkish" disabled={!!busy} onClick={() => void compare()}>Other ways to print it</button>}
     </div>
+  );
+}
+
+function Facts({ plan }: { plan: PrintPlan }) {
+  const t = plan.totals, extra = t.waste + t.support, colors = new Set(plan.plates.flatMap((x) => x.slots)).size;
+  return (
+    <span className="way-facts">
+      <b>{about(t.hours)}</b>
+      <span>{Math.round(t.model + extra)} g{extra >= 3 ? `, ${Math.round(extra)} g wasted` : ''}</span>
+      <span>{t.plates === 1 ? '1 plate' : `${t.plates} plates`}</span>
+      <span>{colors === 1 ? '1 color' : `${colors} colors`}</span>
+      {t.swaps > 0 && <span>{t.swaps.toLocaleString('en-US')} color changes</span>}
+      {t.seams > 0 && <span>{t.seams === 1 ? '1 seam' : `${t.seams} seams`}</span>}
+    </span>
+  );
+}
+
+function Notes({ plan }: { plan: PrintPlan }) {
+  if (!plan.why.length && !plan.cautions.length) return null;
+  return (
+    <ul className="way-notes">
+      {plan.why.map((w) => <li key={w}>{w}</li>)}
+      {plan.cautions.map((w) => <li key={w} className="care">{w}</li>)}
+    </ul>
   );
 }
 
 function PlanCard({ plan, best, open }: { plan: PrintPlan; best: boolean; open: boolean }) {
   const pick = usePlans((s) => s.pick);
-  const t = plan.totals, extra = t.waste + t.support;
   return (
     <article className={`way ${open ? 'on' : ''}`}>
       <button className="way-head" aria-pressed={open} onClick={() => pick(plan)}>
         <span className="way-title">{plan.title}{best && <em>Best</em>}</span>
         <span className="way-sum">{plan.summary}</span>
-        <span className="way-facts">
-          <b>{about(t.hours)}</b>
-          <span>{Math.round(t.model + extra)} g{extra >= 3 ? `, ${Math.round(extra)} g wasted` : ''}</span>
-          <span>{t.plates === 1 ? '1 plate' : `${t.plates} plates`}</span>
-          {t.swaps > 0 && <span>{t.swaps.toLocaleString('en-US')} color changes</span>}
-          {t.seams > 0 && <span>{t.seams === 1 ? '1 seam' : `${t.seams} seams`}</span>}
-        </span>
+        <Facts plan={plan} />
       </button>
-      {open && (plan.why.length > 0 || plan.cautions.length > 0) && (
-        <ul className="way-notes">
-          {plan.why.map((w) => <li key={w}>{w}</li>)}
-          {plan.cautions.map((w) => <li key={w} className="care">{w}</li>)}
-        </ul>
-      )}
     </article>
   );
 }

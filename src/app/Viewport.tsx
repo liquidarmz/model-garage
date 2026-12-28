@@ -194,7 +194,9 @@ export default function Viewport() {
   const selectedPartId = useStore((s) => s.selectedPartId);
   const selectPart = useStore((s) => s.selectPart);
   const base = useStore((s) => s.base);
+  const palette = useStore((s) => s.palette);
   const rejoin = useStore((s) => s.rejoin);
+  const pickFace = useStore((s) => s.pickRejoinFace);
 
   const offsets = useMemo(() => {
     const out = new Map<string, Vec3>();
@@ -233,7 +235,7 @@ export default function Viewport() {
       <directionalLight position={[-400, 200, -300]} intensity={0.5} />
       <group rotation={[-Math.PI / 2, 0, 0]}>
         <Plate />
-        {rejoin && step === 'drop' ? <RejoinScene view={rejoin} /> : step === 'print' && placed.length
+        {rejoin && step === 'drop' ? <RejoinScene view={rejoin} palette={palette} onPick={pickFace} tint /> : step === 'print' && placed.length
           ? placed.map((p) => <PlacedMesh key={p.id} p={p} />)
           : parts.map((p) => {
               const tint = tints.get(p.id);

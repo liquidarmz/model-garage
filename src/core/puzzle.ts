@@ -38,6 +38,8 @@ export interface Mate {
   exact?: boolean;
   /** A ball in a socket. */
   ball?: boolean;
+  /** Holds in every direction, lies where the file says, or has matching outlines. Anything less is a guess. */
+  firm?: boolean;
 }
 
 /** Runs pairs elsewhere, several at a time, and reports each one's mates. */
@@ -240,9 +242,9 @@ export class PuzzleSolver {
       const flat = this.flush(a, b, matrix);
       if (hint <= 0.97 && flat !== null && flat < 0.6) continue;
       // The file's own placement, or two cut faces with the same outline, need no peg to prove they belong.
-      const value = fit(m, hint > 0.97 || (flat ?? 0) > 0.85);
+      const proof = hint > 0.97 || (flat ?? 0) > 0.85, value = fit(m, proof), firm = proof || m.lock > 0.07;
       const same = good.find((g) => near(g.matrix, matrix, this.pts[b]));
-      if (same) { if (value > same.contact) Object.assign(same, { matrix, contact: value, hint }); } else good.push({ a, b, matrix, contact: value, hint });
+      if (same) { if (value > same.contact) Object.assign(same, { matrix, contact: value, hint, firm }); } else good.push({ a, b, matrix, contact: value, hint, firm });
     }
     // Close calls between turns need a finer look than the first samples give.
     const close = good.sort((x, y) => worth(y) - worth(x)).slice(0, 10);
@@ -257,7 +259,7 @@ export class PuzzleSolver {
       const turned: Mate[] = [];
       for (const f of axes) for (let k = 1; k < 24; k++) {
         const matrix = this.settle(a, b, mulMat(turnAbout(f.normal, (k * Math.PI) / 12, p), peg.matrix)), m = this.measure(a, b, matrix);
-        if (m.contact >= LEAST && m.clash < 0.08 && m.lock > 0.05) turned.push({ a, b, matrix, contact: fit(m), hint: this.hint(matrix, turns) * (told ? 1 : 0.9) });
+        if (m.contact >= LEAST && m.clash < 0.08 && m.lock > 0.05) turned.push({ a, b, matrix, firm: true, contact: fit(m), hint: this.hint(matrix, turns) * (told ? 1 : 0.9) });
       }
       for (const g of turned.sort((x, y) => worth(y) - worth(x)).slice(0, 5)) if (this.refine(g) && !good.some((o) => near(o.matrix, g.matrix, this.pts[b]))) good.push(g);
     }
@@ -337,7 +339,7 @@ export class PuzzleSolver {
         for (const next of [() => at, () => this.settle(a, b, at)]) {
           const matrix = next(), m = this.measure(a, b, matrix), hint = this.hint(matrix, turns);
           if (m.contact < LEAST || m.clash > allowed(hint)) continue;
-          good.push({ a, b, matrix, contact: fit(m, true), hint, ball: true });
+          good.push({ a, b, matrix, contact: fit(m, true), hint, ball: true, firm: true });
           return true;
         }
         return false;
@@ -510,7 +512,7 @@ export class PuzzleSolver {
     }
     return {
       places: best.places,
-      mates: best.used.map((m) => ({ ...m, sure: m.exact || m.hint > 0.97 || !mates.some((o) => o !== m && o.a === m.a && o.b === m.b && worth(o) > worth(m) * 0.93) })),
+      mates: best.used.map((m) => ({ ...m, sure: m.exact || m.hint > 0.97 || (!!m.firm && !mates.some((o) => o !== m && o.a === m.a && o.b === m.b && worth(o) > worth(m) * 0.93)) })),
     };
   }
 }

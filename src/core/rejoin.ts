@@ -344,6 +344,23 @@ export class RejoinSession {
     }
   }
 
+  /** The turn that stands the assembled model the way it was designed, as most of its pieces remember it. */
+  private upright(places: (Mat4 | null)[]): Mat4 | null {
+    const votes: { turn: Mat4; weight: number }[] = [];
+    places.forEach((m, i) => {
+      const { hints, volume } = this.pieces[i];
+      for (const h of m ? [hints?.assembly, hints?.design] : []) {
+        if (!h) continue;
+        const turn = mulMat(h, invRigid(m!));
+        turn[12] = turn[13] = turn[14] = 0;
+        const same = votes.find((v) => [0, 1, 2, 4, 5, 6, 8, 9, 10].every((k) => Math.abs(v.turn[k] - turn[k]) < 0.05));
+        if (same) same.weight += volume ** (2 / 3); else votes.push({ turn, weight: volume ** (2 / 3) });
+      }
+    });
+    votes.sort((x, y) => y.weight - x.weight);
+    return votes[0]?.turn ?? null;
+  }
+
   private solve(): PuzzleSolver {
     this.solver ??= new PuzzleSolver(this.wasm, this.pieces.map((p, i) => {
       return { mesh: fromSolid(this.light(i)), faces: p.faces, hints: p.hints, group: p.group, item: p.item };
@@ -364,7 +381,7 @@ export class RejoinSession {
     // Straight cuts that already hold more of the model together win.
     if (placed.length < 2 || placed.length < before.length || (placed.length === before.length && size(placed) <= size(before) * 1.001)) return;
     const anchor = placed.reduce((m, i) => (this.pieces[i].volume > this.pieces[m].volume ? i : m));
-    const base = mulMat(this.pieces[anchor].home, invRigid(places[anchor]!));
+    const base = this.upright(places) ?? mulMat(this.pieces[anchor].home, invRigid(places[anchor]!));
     for (const p of this.pieces) p.matrix = p.home;
     for (const i of placed) this.pieces[i].matrix = mulMat(base, places[i]!);
     this.moved = true;

@@ -199,3 +199,17 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent-2); 
   .main:has(.plan-panel) .view { flex: none; height: 46vh; }
   .plan-panel { width: 100%; border-left: 0; border-top: 1px solid var(--line); overflow: visible; }
 }
+
+/* Putting pieces together */
+.field { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font-size: 12.5px; }
+.field select { background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; font-size: 14px; }
+.card.guess { border-color: rgba(242, 179, 61, 0.55); }
+.card.guess .seam-title { font-weight: 600; }
+input.chip { width: 26px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 7px; background: none; cursor: pointer; overflow: hidden; }
+input.chip::-webkit-color-swatch-wrapper { padding: 0; }
+input.chip::-webkit-color-swatch { border: 0; }
+input.chip::-moz-color-swatch { border: 0; }
+.card .way-notes { padding: 0 0 0 16px; }
+.other-ways { display: flex; flex-direction: column; }
+.other-ways summary { cursor: pointer; color: var(--accent-2); font-size: 13px; padding: 4px 0; }
+.other-ways > *:not(summary) { margin-top: 8px; }

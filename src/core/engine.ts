@@ -7,7 +7,7 @@ import { RejoinSession, bestBottom, type MergeReport, type RejoinEdit, type Rejo
 import type { PrinterProfile } from './printers';
 import { type SplitPlan, type PlanPreset, type Candidate, suggestPlans, shortlist, completePlan } from './smartcut';
 import { type CutSpec, type CutFace, type BuiltPart, buildParts, sectionAnchor } from './pipeline';
-import type { ConnectorSettings } from './connectors';
+import { DEFAULT_CONNECTOR, type ConnectorSettings } from './connectors';
 import { layoutOnPlates, rotationBetween } from './orient';
 import { sampleFigure } from './samples';
 import { type ProjectInfo, isProject, packProject, unpackProject } from './project';
@@ -259,15 +259,35 @@ export class GeometryEngine {
     return this.newPlanner().open(items, files.length === 1 ? files[0].name.replace(/\.[^.]+$/, '') : `${files.length} files`);
   }
 
-  /** Plan the built-in figure with its back painted, so standing it up means a color change on every layer. */
+  /** The built-in figure, cut into three pieces with pins and laid down any which way, like a split model arrives. */
   async planSample(): Promise<ModelSummary> {
     const solid = await sampleFigure(150);
-    const mesh = fromSolid(solid);
+    const cut = (z: number): CutSpec => ({ id: `s${z}`, plane: { normal: [0, 0, 1], offset: z }, anchor: [0, 0, z], neck: 0, reasons: [] });
+    const { parts } = await buildParts(solid, [cut(56), cut(105.5)], { ...DEFAULT_CONNECTOR, type: 'pin' });
     solid.delete();
-    const p = mesh.positions, idx = mesh.indices;
-    mesh.colors = Uint8Array.from({ length: idx.length / 3 }, (_, t) => (p[idx[t * 3] * 3 + 1] + p[idx[t * 3 + 1] * 3 + 1] + p[idx[t * 3 + 2] * 3 + 1] > 9 ? 1 : 0));
-    return this.newPlanner().open([{ name: 'Sample figure', parts: [mesh], negatives: [], palette: ['#3E6FB0', '#E2B23C'] }], 'Sample figure');
+    const items = parts.filter((p) => p.kind === 'part').map((p, i): ModelItem => {
+      const lying = p.solid.rotate([90 * i, 0, 35 * i]), { min } = lying.boundingBox(), flat = lying.translate([90 * i, 0, -min[2]]), mesh = fromSolid(flat);
+      lying.delete(); flat.delete();
+      return { name: ['Legs', 'Body', 'Head'][i] ?? p.name, parts: [{ ...mesh, colors: new Uint8Array(mesh.indices.length / 3).fill(i) }], negatives: [], palette: ['#3E6FB0', '#C8452F', '#E2B23C'] };
+    });
+    for (const p of parts) p.solid.delete();
+    return this.newPlanner().open(items, 'Sample figure');
   }
+
+  /** Work out how the pieces of the open model go together. */
+  async puzzleSolve(force = false): Promise<{ state: (RejoinState & { meshes: TriMesh[] }) | null; summary: ModelSummary }> {
+    const p = this.needPlanner(), state = await p.assemble(force);
+    return { state: state && { ...state, meshes: p.puzzle.meshes() }, summary: p.summary! };
+  }
+
+  async puzzleEdit(edit: RejoinEdit): Promise<RejoinState> { return this.needPlanner().puzzle.edit(edit); }
+
+  async puzzleFuse(palette: string[], reach: number): Promise<{ report: MergeReport; summary: ModelSummary }> {
+    const p = this.needPlanner(), report = await p.fuse(palette, reach);
+    return { report, summary: p.summary! };
+  }
+
+  async planWhole(printer: PrinterProfile): Promise<PrintPlan | null> { return this.needPlanner().wholePlan(printer); }
 
   async planFor(printer: PrinterProfile): Promise<PrintPlan[]> { return this.needPlanner().plans(printer); }
 
@@ -349,4 +369,4 @@ function toPartData(p: BuiltPart): PartData {
 }
 
 /** Methods callable across the worker boundary. */
-export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose' | 'cutChoices' | 'finishPlan' | 'saveProject' | 'open' | 'export3mf' | 'planOpen' | 'planSample' | 'planFor' | 'planView' | 'planExport';
+export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose' | 'cutChoices' | 'finishPlan' | 'saveProject' | 'open' | 'export3mf' | 'planOpen' | 'planSample' | 'puzzleSolve' | 'puzzleEdit' | 'puzzleFuse' | 'planWhole' | 'planFor' | 'planView' | 'planExport';

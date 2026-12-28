@@ -9,7 +9,7 @@ import { type PlateEstimate, type PrintSettings, STANDARD, estimatePlate } from 
 import { type Rot, UPRIGHT, mulRot, spin, turnPositions } from './layers';
 import { type ProjectObject, writeProject } from './project3mf';
 import { puzzleCrew } from './puzzleCrew';
-import { RejoinSession, bestBottom } from './rejoin';
+import { type MergeReport, type RejoinState, RejoinSession, bestBottom } from './rejoin';
 import { rotationBetween } from './orient';
 import { buildParts } from './pipeline';
 import { DEFAULT_CONNECTOR } from './connectors';
@@ -61,8 +61,8 @@ export interface ModelSummary {
   palette: string[];
   /** The printer the project was made for, when it says so. */
   madeFor?: string;
-  /** Seams found between pieces, and how the rejoined model came out. */
-  rejoin: { state: 'whole' | 'kit' | 'none' | 'failed' | 'joined' | 'partly'; note: string; seams: number };
+  /** Whether the pieces belong together, and how far putting them together has come. */
+  rejoin: { state: 'whole' | 'apart' | 'kit' | 'none' | 'found' | 'joined'; note: string; seams: number };
   locked: boolean;
   notes: string[];
 }
@@ -85,6 +85,8 @@ export class Planner {
   private whole: PartSet | null = null;
   private wholeSolid: Manifold | null = null;
   private solids: Manifold[] = [];
+  private source: ModelItem[] = [];
+  private session: RejoinSession | null = null;
   private cuts = new Map<string, PartSet | null>();
   /** Parts with close colors merged, for printers that can't hold them all. */
   private merged = new Map<string, Part>();
@@ -95,10 +97,9 @@ export class Planner {
   private name = 'Model';
   summary: ModelSummary | null = null;
 
-  /** Read the pieces, repair them and see whether they belong together. */
+  /** Read the pieces and repair them. */
   async open(items: ModelItem[], name: string): Promise<ModelSummary> {
     this.dispose();
-    const wasm = await getKernel();
     this.name = name;
     this.palette = items.find((i) => i.palette)?.palette?.slice(0, 32) ?? ['#D0D0D0'];
     this.settings = items.find((i) => i.settings)?.settings ?? {};
@@ -124,9 +125,8 @@ export class Planner {
     let rejoin: ModelSummary['rejoin'] = { state: 'whole', note: 'It came in one piece.', seams: 0 };
     if (locked) {
       rejoin = { state: 'none', note: 'Its colors change at set heights, so it stays exactly as the file has it.', seams: 0 };
-    } else if (items.length > 1) rejoin = await this.tryRejoin(wasm, items);
-    if (items.length === 1) { this.whole = null; this.wholeSolid = null; }
-    this.files.seams = rejoin.seams;
+    } else if (items.length > 1) rejoin = { state: 'apart', note: 'It came in pieces.', seams: 0 };
+    this.source = items;
     this.summary = {
       name, palette: this.palette, madeFor: this.settings.printer, rejoin, locked, notes,
       pieces: parts.map((p) => ({ name: p.name, triangles: p.mesh.indices.length / 3, size: boxOf(p.hull), colors: p.bands ? [...new Set(p.bands.map((b) => b.slot))] : p.mesh.colors ? [...new Set(p.mesh.colors)] : [p.slot] })),
@@ -134,73 +134,82 @@ export class Planner {
     return this.summary;
   }
 
-  private async tryRejoin(wasm: Awaited<ReturnType<typeof getKernel>>, items: ModelItem[]): Promise<ModelSummary['rejoin']> {
-    const parts = this.files.parts;
-    if (looksLikeKit(parts)) return { state: 'kit', note: 'Several pieces are identical, so this looks like a kit. The pieces stay separate.', seams: 0 };
-    if (parts.length > 24) return { state: 'none', note: 'Too many separate pieces to be one split model.', seams: 0 };
-    const session = new RejoinSession(wasm);
+  /**
+   * Work out how the pieces go together. Null when they do not belong together, unless `force` asks for the
+   * arrangement anyway. Nothing is fused yet, so it can be looked at and corrected first.
+   */
+  async assemble(force = false): Promise<RejoinState | null> {
+    const sum = this.summary, parts = this.files.parts;
+    if (!sum) throw new Error('Drop a model first.');
+    if (parts.length < 2 || sum.locked) return null;
+    this.session?.dispose();
+    this.session = null;
+    const say = (state: ModelSummary['rejoin']['state'], note: string) => { sum.rejoin = { state, note, seams: 0 }; return null; };
+    if (!force && looksLikeKit(parts)) return say('kit', 'Several pieces are identical, so this looks like a set, not one split model.');
+    const session = new RejoinSession(await getKernel());
     session.crew = puzzleCrew;
     session.progress = this.progress;
     try {
-      this.progress('Looking for matching cut faces');
-      await session.open(items, this.solids);
-      const st = session.state();
-      // Pieces hang together through joints we can trust: already touching in the file, or a clear match.
-      const root = st.pieces.map((_, i) => i);
-      const find = (i: number): number => (root[i] === i ? i : (root[i] = find(root[i])));
-      let seams = 0;
-      for (const j of st.joints) {
-        if (j.how === 'matched' && !j.sure) continue;
-        // Parts that only brush against each other on the plate are neighbors, not a cut model.
-        if (j.sunk < 5 && j.area < 0.08 * Math.min(st.pieces[j.a].volume, st.pieces[j.b].volume) ** (2 / 3)) continue;
-        const a = find(j.a), b = find(j.b);
-        if (a !== b) { root[a] = b; seams++; }
-      }
-      // Joints that look right but could go together more than one way are left for the person to glue.
-      const loose = root.map((_, i) => find(i));
-      const top = (i: number): number => (loose[i] === i ? i : (loose[i] = top(loose[i])));
-      let unsure = 0;
-      for (const j of st.joints) {
-        if (j.how !== 'matched' || j.sure) continue;
-        const a = top(j.a), b = top(j.b);
-        if (a !== b) { loose[a] = b; unsure++; }
-      }
-      const groups = new Map<number, number[]>();
-      root.forEach((_, i) => { const r = find(i); groups.set(r, [...(groups.get(r) ?? []), i]); });
-      const vol = (g: number[]) => g.reduce((s, i) => s + st.pieces[i].volume, 0);
-      const main = [...groups.values()].sort((a, b) => vol(b) - vol(a)).find((g) => g.length > 1);
-      if (!main) return { state: 'none', note: 'No matching cut faces found, so the pieces print separately.', seams: 0 };
-      if (st.pieces.length !== parts.length) {
-        // The rejoiner may break loose shells apart; the leftovers can't be told from the file's own pieces then.
-        if (main.length !== st.pieces.length) return { state: 'none', note: 'Only some of the loose bits match up, so the pieces stay as they came.', seams };
-      }
-      st.pieces.forEach((_, i) => { if (!main.includes(i)) session.edit({ kind: 'include', piece: i, on: false }); });
-      const { solid, report } = session.merge({ reach: 0.4 });
-      if (report.bodies > 1 || report.weakest < 0.6 || report.overlap > 0.03) {
-        solid.delete();
-        return { state: 'failed', note: 'The pieces match, but they do not fuse into one solid body. They print separately.', seams };
-      }
-      let up = solid;
-      const bottom = session.moved ? bestBottom(fromSolid(solid)) : null;
-      if (bottom) { up = solid.transform(rotationBetween(bottom, [0, 0, -1]) as never); solid.delete(); }
-      const all = main.length === st.pieces.length;
-      this.wholeSolid = up;
-      this.progress('Measuring the rejoined model');
-      const joined = preparePart(all ? 'Whole model' : 'Joined pieces', up, parts[main[0]]?.slot ?? 0);
-      const rest = all ? [] : parts.filter((_, i) => !main.includes(i));
-      const extra: string[] = [];
-      if (report.gapsClosed) extra.push(`Closed ${plural(report.gapsClosed, 'gap')} up to ${report.widestGap.toFixed(1)} mm wide.`);
-      if (report.cavitiesFilled) extra.push(`Filled ${plural(report.cavitiesFilled, 'old connector hole')}.`);
-      this.whole = { id: 'whole', parts: [joined, ...rest], seams: all ? 0 : seams + unsure - (main.length - 1), notes: extra };
-      return {
-        state: all ? 'joined' : 'partly', seams: all ? seams : seams + unsure,
-        note: all ? `All ${main.length} pieces fit back together into one solid body.` : `${main.length} of ${st.pieces.length} pieces fit back together. ${unsure ? 'The rest could go on more than one way round, so they stay separate.' : 'The rest stay separate.'}`,
-      };
-    } catch {
-      return { state: 'failed', note: 'The pieces could not be put back together cleanly, so they print separately.', seams: 0 };
-    } finally {
+      await session.open(this.source, this.solids);
+    } catch (e) {
       session.dispose();
+      return say('none', e instanceof Error ? e.message : 'The pieces could not be compared.');
     }
+    const st = session.state();
+    // Parts that only brush against each other on the plate are neighbors, not a split model.
+    const real = st.joints.some((j) => (j.how === 'matched' ? j.sure : !session.moved && (j.sunk >= 5 || j.area >= 0.08 * Math.min(st.pieces[j.a].volume, st.pieces[j.b].volume) ** (2 / 3))));
+    if (!real && !force) {
+      session.dispose();
+      return say('none', 'The pieces do not fit into each other, so this looks like separate objects.');
+    }
+    // Pieces that belong nowhere start out left aside.
+    st.pieces.forEach((p, i) => { if (!p.connected && p.include && !force) session.edit({ kind: 'include', piece: i, on: false }); });
+    this.session = session;
+    const n = st.pieces.filter((p) => p.connected).length;
+    sum.rejoin = { state: 'found', note: n === st.pieces.length ? `All ${n} pieces fit together.` : `${n} of ${st.pieces.length} pieces fit together.`, seams: n - 1 };
+    this.files.seams = n - 1;
+    return session.state();
+  }
+
+  /** The pieces as they are being put together. */
+  get puzzle(): RejoinSession {
+    if (!this.session) throw new Error('Nothing is being put together.');
+    return this.session;
+  }
+
+  /** Fuse the pieces that are switched on into one solid; the rest print beside it. */
+  async fuse(palette = this.palette, reach = 0.4): Promise<MergeReport> {
+    const { state, solid, report } = { state: this.puzzle.state(), ...this.puzzle.merge({ reach }) };
+    const used = state.pieces.filter((p) => p.include).length;
+    if (report.bodies > 1 || report.weakest < 0.6) {
+      solid.delete();
+      throw new Error(report.bodies > 1 ? 'Some pieces do not touch the rest. Join them by hand, or leave them out.' : 'One joint is too thin to hold. Look over the joints marked in yellow.');
+    }
+    this.palette = palette;
+    const bottom = this.puzzle.moved ? bestBottom(fromSolid(solid)) : null;
+    let up = solid;
+    if (bottom) { up = solid.transform(rotationBetween(bottom, [0, 0, -1]) as never); solid.delete(); }
+    this.wholeSolid?.delete();
+    this.wholeSolid = up;
+    this.progress('Measuring the whole model');
+    const extra: string[] = [];
+    if (report.gapsClosed) extra.push(`Closed ${plural(report.gapsClosed, 'gap')} up to ${report.widestGap.toFixed(1)} mm wide.`);
+    if (report.cavitiesFilled) extra.push(`Filled ${plural(report.cavitiesFilled, 'hidden hole')} inside the joints.`);
+    this.whole = { id: 'whole', parts: [preparePart(this.name, up, 0)], seams: 0, notes: extra };
+    this.cuts.clear();
+    this.merged.clear();
+    this.summary!.palette = palette;
+    this.summary!.rejoin = { state: 'joined', note: `${used} pieces fused into one solid body.${used < state.pieces.length ? ` ${state.pieces.length - used} left out.` : ''}`, seams: used - 1 };
+    return report;
+  }
+
+  /** The fused model on one printer: full size when it fits, or as big as it goes. */
+  wholePlan(printer: PrinterProfile): PrintPlan | null {
+    if (!this.whole) return null;
+    const set = this.fitColors(this.whole, printer);
+    this.progress(`Fitting it on the ${printer.name}`);
+    const plan = this.arrange(printer, set, 'whole') ?? this.shrink(printer, set);
+    return plan && this.explain([plan], printer)[0];
   }
 
   /** Every sensible way to print the model on one printer, unranked. The file's own way comes first. */
@@ -514,6 +523,9 @@ export class Planner {
   }
 
   dispose() {
+    this.session?.dispose();
+    this.session = null;
+    this.source = [];
     for (const s of this.solids) s.delete();
     this.solids = [];
     this.wholeSolid?.delete();

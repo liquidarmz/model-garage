@@ -98,12 +98,18 @@ describe('planning', () => {
 
   it('puts a split model back together and drops the glue', async () => {
     const p = new Planner();
-    const s = await p.open([item('Top', box(40, 40, 20, [0, 0, 10])), item('Bottom', box(40, 40, 20, [0, 0, -10]))], 'split');
-    expect(s.rejoin.state).toBe('joined');
+    await p.open([item('Top', box(40, 40, 20, [0, 0, 10])), item('Bottom', box(40, 40, 20, [0, 0, -10]))], 'split');
+    const st = await p.assemble();
+    expect(st!.pieces.every((x) => x.include)).toBe(true);
+    await p.fuse(['#D0D0D0', '#ff0000']);
+    expect(p.summary!.rejoin.state).toBe('joined');
+    const w = p.wholePlan(printer('bambu-p2s'))!;
+    expect([w.kind, w.scale, w.pieces.length]).toEqual(['whole', 1, 1]);
     p.dispose();
     const q = new Planner();
-    const r = await q.open([item('Top', box(40, 40, 30, [0, 0, 15])), item('Bottom', box(40, 40, 20, [0, 0, -10]))], 'split');
-    expect(r.rejoin.state).toBe('joined');
+    await q.open([item('Top', box(40, 40, 30, [0, 0, 15])), item('Bottom', box(40, 40, 20, [0, 0, -10]))], 'split');
+    expect(await q.assemble()).not.toBeNull();
+    await q.fuse();
     const plans = await q.plans(printer('bambu-p2s')), best = rank(plans, 'seams')[0];
     expect(best.set).toBe('whole');
     expect(best.totals.seams).toBe(0);
@@ -113,7 +119,8 @@ describe('planning', () => {
   it('does not fuse unrelated files that sit inside each other', async () => {
     const p = new Planner();
     const s = await p.open([item('Cube', box(40, 40, 40)), item('Slab', box(70, 20, 12)), item('Post', box(9, 13, 60))], 'pile');
-    expect(['none', 'failed']).toContain(s.rejoin.state);
+    expect(await p.assemble()).toBeNull();
+    expect(s.rejoin.state).toBe('none');
     const plans = await p.plans(printer('bambu-p2s'));
     expect(plans.every((x) => x.set === 'files')).toBe(true);
     p.dispose();
