@@ -35,7 +35,7 @@ Everything runs in the browser. Your model file is never uploaded. When you ask 
 5. **Estimate.** Hours and grams come from the sliced outline, skin, supports, color changes and purge. The rates in `tuning.ts` were fitted to 37 plates sliced in Bambu Studio 2.9.2 and OrcaSlicer 2.4.2. On those plates hours were off by 6% on average for color prints (23% at worst) and 9% for single-color prints (29% at worst).
 6. **Rank.** By what matters to you: balanced, fastest, least waste, no seams or full size.
 
-Limits: rates are for plain PLA with a 0.4 mm nozzle and the standard profile. Support weight on tall hollow parts tends to come out low. The planner does not check strength.
+Limits: rates are for plain PLA with a 0.4 mm nozzle and the standard profile. Flat pictures with very fine detail can take twice the estimate (a 1.8 million triangle one was guessed at 3.6 h and sliced at 7.6 h). Support weight on tall hollow parts tends to come out low. Support blockers and enforcers from the file are kept only while a part stands as it came; painted supports are not carried over. Exports always use a 0.4 mm nozzle. The planner does not check strength.
 
 ## Tools for editing by hand
 
@@ -124,11 +124,11 @@ tests/          Vitest suite
 
 ## Tested
 
-Planner exports sliced for real, in Bambu Studio 2.9.2 on Linux, 0.4 mm nozzle, standard profile, same settings for every row of a model. None of these has been printed yet.
+Planner exports sliced for real, in Bambu Studio 2.9.2 on Linux with the same settings on both sides of a row: 0.4 mm nozzle and the standard profile unless the row says otherwise. None of these has been printed yet.
 
 | Model | Printer | As it came | Best plan |
 | --- | --- | --- | --- |
-| Large helmet in two halves | H2C | 37.8 h, 878 g | Turned: 26.9 h, 615 g |
+| Large helmet in two halves | H2S, 0.6 mm nozzle, the file's own settings | 21.3 h, 953 g | Turned: 17.3 h, 718 g |
 | Mask in four painted pieces, nine colors | H3C | 42.9 h, 987 g, 3 plates | Rejoined: 41.2 h, 927 g, 1 plate, nothing to glue |
 | Phone stand in five parts | P2S | 1.75 h, 70 g | Turned: 1.40 h, 67 g. Rejoined: 1.60 h, 65 g, nothing to glue |
 | Two-color figure in eight parts | P2S | 3.1 h, 70 g, 2 plates | No faster way found: turned is 3.3 h, 76 g on 1 plate |
