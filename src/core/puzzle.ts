@@ -4,6 +4,7 @@ import { TriTree } from './bvh';
 import { type FlatFace, fitFaces, solve } from './flatFaces';
 import { cross, dot, normalize } from './geometry';
 import { type Mat4, IDENTITY, invRigid, mapDir, mapPoint, moveBy, mulMat, turnAbout } from './mat';
+import { Zones } from './zones';
 import { type TriMesh, type Vec3, computeBounds, triangleNormalsAndAreas } from './mesh';
 
 /** What the file says about where a piece belongs. Both turn the piece as loaded into a shared space. */
@@ -18,6 +19,10 @@ export interface PuzzlePiece {
   mesh: TriMesh;
   faces: FlatFace[];
   hints?: PlaceHints;
+  /** Pieces with the same number already sit right relative to each other. */
+  group?: number;
+  /** Pieces from the same file part, which may already touch where they belong. */
+  item?: number;
 }
 
 /** One way two pieces mate: `matrix` moves B into A's coordinates. */
@@ -50,7 +55,7 @@ const SUNK = 1.2;
 /** Share of a piece that may end up inside another. */
 const CLASH = 0.012;
 
-interface Samples { p: Float32Array; n: Float32Array; count: number; each: number; min: Vec3; max: Vec3; tree: TriTree; tn: Float32Array }
+interface Samples { p: Float32Array; n: Float32Array; count: number; each: number; min: Vec3; max: Vec3; tree: TriTree; zones: Zones; tn: Float32Array }
 
 /** Evenly spread points on a surface; the same ones every time. With no count, picks enough to show details a few millimeters wide. */
 export function spread(mesh: TriMesh, count: number) {
@@ -77,7 +82,7 @@ export function spread(mesh: TriMesh, count: number) {
 
 function sample(mesh: TriMesh, count: number): Samples {
   const { min, max } = computeBounds(mesh.positions);
-  return { ...spread(mesh, count), min, max, tree: new TriTree(mesh) };
+  return { ...spread(mesh, count), min, max, tree: new TriTree(mesh), zones: new Zones(mesh) };
 }
 
 /** Works out where pieces go by trying placements and measuring how much surface mates without a clash. */
@@ -93,6 +98,7 @@ export class PuzzleSolver {
     return Math.abs(A.each / B.each - 1) < 0.03 && p.every((v, k) => Math.abs(v / q[k] - 1) < 0.05);
   }
   private known = new Map<string, { contact: number; clash: number }>();
+  private mates: Mate[] | null = null;
   progress: (label: string) => void = () => {};
 
   constructor(wasm: ManifoldToplevel, pieces: PuzzlePiece[]) {
@@ -102,19 +108,35 @@ export class PuzzleSolver {
     this.balls = pieces.map((p) => { const s = spread(p.mesh, 0); return findBalls(s.p, s.n, s.count, s.each); });
   }
 
-  solve(): PuzzleResult {
-    const n = this.pieces.length, mates: Mate[] = [];
-    for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
-      this.progress(`Trying piece ${a + 1} against piece ${b + 1} of ${n}`);
-      mates.push(...this.pair(a, b));
+  /** Best arrangement, leaving out joints the person turned down and keeping the ones they made. */
+  solve(not: Mate[] = [], fixed: Mate[] = []): PuzzleResult {
+    const n = this.pieces.length;
+    if (!this.mates) {
+      this.mates = [];
+      for (let a = 0, k = 0; a < n; a++) for (let b = a + 1; b < n; b++) {
+        this.progress(`Trying the pieces against each other (${Math.round((++k / (n * (n - 1))) * 200)}%)`);
+        this.mates.push(...this.pair(a, b));
+      }
     }
-    this.progress('Finding the arrangement that uses every piece');
-    return this.assemble(mates);
+    this.progress('Finding the arrangement that fits best');
+    const gone = (m: Mate) => not.some((o) => o.a === m.a && o.b === m.b && near(o.matrix, m.matrix, this.pts[m.b]));
+    const settled = (m: Mate) => fixed.some((o) => o.a === m.a && o.b === m.b);
+    return this.assemble([...fixed.map((m) => ({ ...m, exact: true })), ...this.mates.filter((m) => !gone(m) && !settled(m))]);
+  }
+
+  /** Other ways the same two pieces go together, best first. */
+  options(a: number, b: number): Mate[] {
+    return (this.mates ?? []).filter((m) => m.a === a && m.b === b);
   }
 
   /** Ways to mate two pieces, best first. */
   pair(a: number, b: number): Mate[] {
     const A = this.pieces[a], B = this.pieces[b], tries: Mat4[] = [];
+    const together = A.group !== undefined && A.group === B.group;
+    if (together || (A.item !== undefined && A.item === B.item)) {
+      const m = this.measure(a, b, IDENTITY);
+      if (together || (m.contact > LEAST && m.clash < allowed(1))) return [{ a, b, matrix: IDENTITY, contact: Math.max(m.contact, LEAST), hint: 1, exact: true }];
+    }
     if (A.hints?.design && B.hints?.design) {
       const exact = this.slide(a, b);
       if (exact) return [exact];
@@ -148,8 +170,8 @@ export class PuzzleSolver {
       if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: r.contact * trust(this.hint(t, turns)) });
     }
     const tried: Mat4[] = [];
-    for (const { t } of rough.sort((x, y) => y.value - x.value)) {
-      if (tried.length >= 24) break;
+    for (const { t, value } of rough.sort((x, y) => y.value - x.value)) {
+      if (tried.length >= 14 || value < rough[0].value * 0.2) break;
       if (tried.some((o) => near(o, t, this.pts[b]))) continue;
       tried.push(t);
       // Snug parts can settle too deep; then a gentler nudge, or none, is the better place.
@@ -169,7 +191,7 @@ export class PuzzleSolver {
     const kept: Mate[] = [], mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3;
     for (const m of good.sort((x, y) => worth(y) - worth(x))) {
       const c = mapPoint(m.matrix, mid);
-      if (kept.length < 14 && kept.filter((o) => Math.hypot(...mapPoint(o.matrix, mid).map((v, k) => v - c[k])) < 3).length < 4) kept.push(m);
+      if (kept.length < 10 && kept.filter((o) => Math.hypot(...mapPoint(o.matrix, mid).map((v, k) => v - c[k])) < 3).length < 4) kept.push(m);
     }
     return kept;
   }
@@ -212,7 +234,7 @@ export class PuzzleSolver {
     const [la, ta] = span(a, ha), [lb, tb] = span(b, hb), found: { d: number; v: number }[] = [];
     const at = (d: number) => mulMat(moveBy(up.map((x) => x * d) as Vec3), base);
     for (let d = la - tb; d <= ta - lb; d += 1.5) {
-      const m = this.measure(a, b, at(d), 1800, 1.6);
+      const m = this.measure(a, b, at(d), 1400, 1.6, 500);
       found.push({ d, v: m.clash > 0.03 ? 0 : m.contact });
     }
     if (!found.length) return null;
@@ -250,6 +272,8 @@ export class PuzzleSolver {
       const checks = i % 4 === 0;
       if (checks) looked++;
       if (q[0] < A.min[0] - touch || q[1] < A.min[1] - touch || q[2] < A.min[2] - touch || q[0] > A.max[0] + touch || q[1] > A.max[1] + touch || q[2] > A.max[2] + touch) continue;
+      const zone = A.zones.at(q[0], q[1], q[2]);
+      if (zone) { if (zone === 2 && checks) deep++; continue; }
       const h = A.tree.closest(q[0], q[1], q[2], touch);
       if (!h && checks && A.tree.inside(q)) {
         deep += A.tree.closest(q[0], q[1], q[2], SUNK) ? 0.12 : 1;
@@ -274,10 +298,10 @@ export class PuzzleSolver {
       const reach = pass < 4 ? near * 2 : near;
       const M = Array.from({ length: 6 }, () => new Array(7).fill(0)), c = mapPoint(m, B.min.map((v, k) => (v + B.max[k]) / 2) as Vec3);
       let used = 0;
-      for (let s = 0; s < B.count; s += 2) {
+      for (let s = 0; s < B.count; s += pass < 4 ? 5 : 2) {
         const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
         if ([0, 1, 2].some((k) => q[k] < A.min[k] - reach || q[k] > A.max[k] + reach)) continue;
-        const h = A.tree.closest(q[0], q[1], q[2], reach);
+        const h = A.zones.at(q[0], q[1], q[2]) ? null : A.tree.closest(q[0], q[1], q[2], reach);
         if (!h) continue;
         const n: Vec3 = [A.tn[h.tri * 3], A.tn[h.tri * 3 + 1], A.tn[h.tri * 3 + 2]];
         if (dot(mapDir(m, [B.n[o], B.n[o + 1], B.n[o + 2]]), n) > -0.9) continue;
@@ -313,15 +337,22 @@ export class PuzzleSolver {
         const next = new Map<string, State>();
         for (const s of beam) {
           if (s.score > best.score) best = s;
+          const seen = new Set<string>();
           for (const m of mates) {
             const fresh = s.places[m.a] ? m.b : m.a, old = fresh === m.a ? m.b : m.a;
             if (s.places[fresh] || !s.places[old]) continue;
             const place = mulMat(s.places[old]!, fresh === m.b ? m.matrix : invRigid(m.matrix));
+            // Several joints often lead to the same spot.
+            const spot = fresh + ':' + [...mapPoint(place, this.pts[fresh].min), ...mapPoint(place, this.pts[fresh].max)].map((x) => Math.round(x * 2)).join();
+            if (seen.has(spot)) continue;
+            seen.add(spot);
+            const against = (i: number) => (i < fresh ? mulMat(invRigid(s.places[i]!), place) : mulMat(invRigid(place), s.places[i]!));
+            if (s.places.some((p, i) => p && i !== old && this.measure(Math.min(i, fresh), Math.max(i, fresh), against(i), 220, 1.2, 220).clash > 0.1)) continue;
             let gain = 0, ok = true;
             for (let i = 0; i < n && ok; i++) {
               if (!s.places[i]) continue;
               const [a, b] = i < fresh ? [i, fresh] : [fresh, i];
-              const r = this.measure(a, b, i < fresh ? mulMat(invRigid(s.places[i]!), place) : mulMat(invRigid(place), s.places[i]!), 2400);
+              const r = this.measure(a, b, against(i), 2400, TOUCH, 900);
               // The pair's own fit was already judged when it was found.
               if (i !== old && r.clash > CLASH * 1.7) ok = false;
               if (r.contact > LEAST * 0.5) gain += r.contact * (twins[a][b] ? 0.15 : 1);
@@ -335,7 +366,7 @@ export class PuzzleSolver {
             if (!twin || twin.score < state.score) next.set(key, state);
           }
         }
-        beam = [...next.values()].sort((x, y) => y.score - x.score).slice(0, 14);
+        beam = [...next.values()].sort((x, y) => y.score - x.score).slice(0, 10);
       }
       if (best.count === n) break;
     }

@@ -1,9 +1,10 @@
 import type { Manifold, ManifoldToplevel } from 'manifold-3d';
-import { fromSolid, solidBounds, solidFromMesh, toSolid, dot } from './geometry';
+import { fromSolid, simplified, solidBounds, solidFromMesh, toSolid, dot } from './geometry';
 import { TriTree } from './bvh';
 import { type FlatFace, type Fit, FaceFinder, combineFaces, fitFaces } from './flatFaces';
 import type { ModelItem } from './loaders';
 import { IDENTITY, type Mat4, invRigid, mapPoint, moveBy, mulMat, turnAbout } from './mat';
+import { type Mate, type PlaceHints, PuzzleSolver } from './puzzle';
 import { type TriMesh, type Vec3, pickTriangles, shellTriangles, splitShells, transformMesh, triAdjacency, triangleNormalsAndAreas } from './mesh';
 import { FILLER, type FlatSeam, fillContact, fillFlatSeam, findContact, flatSeam, plugSlot, sharedRegion } from './seam';
 
@@ -13,6 +14,10 @@ const MAX_FLAT_GAP = 5;
 const MIN_SCORE = 0.72;
 /** Parts from different files that share more of their volume than this were not placed on purpose. */
 const SUNK = 0.35;
+/** Play around a plug that was found by its shape is closed up to this wide, mm. */
+const PLAY = 1.3;
+/** More pieces than this take too long to try against each other. */
+const PUZZLE_MAX = 30;
 
 interface Piece {
   name: string;
@@ -37,9 +42,11 @@ interface Piece {
   combined: FlatFace[];
   finder: FaceFinder;
   tree?: TriTree;
+  hints?: PlaceHints;
 }
 
-interface Match { a: number; fa: FlatFace; b: number; fb: FlatFace; fits: Fit[]; pick: number; sure: boolean; hand: boolean }
+/** Two pieces found to belong together, by their cut faces or (without faces) by the shape of plug and socket. */
+interface Match { a: number; fa?: FlatFace; b: number; fb?: FlatFace; fits: Fit[]; pick: number; sure: boolean; hand: boolean }
 
 interface Joint {
   id: number;
@@ -125,6 +132,8 @@ export class RejoinSession {
   private joints: Joint[] = [];
   private matches: Match[] = [];
   private rejected = new Set<string>();
+  private solver: PuzzleSolver | null = null;
+  private refused: Mate[] = [];
   private palette: string[] | null = null;
   private nextId = 1;
   /** Curved gaps up to this wide are closed, mm. */
@@ -162,7 +171,7 @@ export class RejoinSession {
         source++;
         // A plate often saves several loose pieces as one object (a pair of horns, say), so each must be free to move.
         const loose = item.parts.length === 1 ? separate(this.wasm, fixed.solid) : [fixed.solid];
-        loose.forEach((s, k) => this.add(loose.length > 1 ? `${name} ${k + 1}` : name, loose.length > 1 ? group++ : group, source, n, s, k ? [] : fixed.repaired));
+        loose.forEach((s, k) => this.add(loose.length > 1 ? `${name} ${k + 1}` : name, loose.length > 1 ? group++ : group, source, n, s, k ? [] : fixed.repaired, item.hints));
       }
       group++;
     }
@@ -171,11 +180,11 @@ export class RejoinSession {
     this.solveAll();
   }
 
-  private add(name: string, group: number, source: number, item: number, solid: Manifold, notes: string[]) {
+  private add(name: string, group: number, source: number, item: number, solid: Manifold, notes: string[], hints?: PlaceHints) {
     const mesh = fromSolid(solid);
     const finder = new FaceFinder(mesh);
     const faces = finder.all(3);
-    this.pieces.push({ name, group, source, item, home: IDENTITY, solid, mesh, notes, volume: solid.volume(), include: true, matrix: IDENTITY, finder, faces, combined: combineFaces(this.wasm, faces) });
+    this.pieces.push({ hints, name, group, source, item, home: IDENTITY, solid, mesh, notes, volume: solid.volume(), include: true, matrix: IDENTITY, finder, faces, combined: combineFaces(this.wasm, faces) });
   }
 
   dispose() {
@@ -209,14 +218,16 @@ export class RejoinSession {
   edit(e: RejoinEdit): RejoinState {
     if (e.kind === 'include') this.pieces[e.piece].include = e.on;
     else if (e.kind === 'slot') this.pieces[e.piece].slot = e.slot ?? undefined;
-    else if (e.kind === 'restart') { this.rejected.clear(); this.matches = []; this.solveAll(); }
+    else if (e.kind === 'restart') { this.rejected.clear(); this.refused = []; this.matches = []; this.solveAll(); }
     else if (e.kind === 'mate') this.mate(e.a, e.pa, e.b, e.pb);
     else {
       const j = this.joints.find((x) => x.id === e.joint);
       if (!j) throw new Error('That joint is gone.');
       if (e.kind === 'reject') {
         if (!j.match) throw new Error('These pieces came placed this way in the file.');
-        this.rejected.add(matchKey(j.match));
+        const m = j.match;
+        if (m.fa) this.rejected.add(matchKey(m));
+        else this.refused.push({ a: m.a, b: m.b, matrix: m.fits[m.pick].matrix, contact: 0, hint: 0 });
         this.matches = this.matches.filter((m) => m !== j.match && m.hand);
         this.solveAll();
       } else {
@@ -264,19 +275,8 @@ export class RejoinSession {
     // Hand-made joints first, then matches found by shape.
     for (const m of this.matches) this.apply(m);
     if (this.matches.length) this.findJoints();
-    if (this.clusters().length > 1) {
-      this.progress('Matching cut faces');
-      for (const m of this.candidates()) {
-        const label = this.clusterOf();
-        if (label[m.a] === label[m.b]) continue;
-        if (this.matches.some((x) => x.fa === m.fa || x.fb === m.fb || x.fa === m.fb || x.fb === m.fa)) continue;
-        // Skip turns that would push one part through another.
-        if (!this.seat(m, label)) continue;
-        this.apply(m);
-        this.matches.push(m);
-        this.findJoints();
-      }
-    }
+    if (this.clusters().length > 1) this.matchFaces();
+    if (this.clusters().length > 1 && this.pieces.length <= PUZZLE_MAX) this.puzzle();
     // Small pieces that belong nowhere are almost always loose connector pins.
     const biggest = Math.max(...this.pieces.map((p) => p.volume));
     const main = this.mainCluster();
@@ -287,6 +287,52 @@ export class RejoinSession {
       if (kin) p.matrix = kin.matrix;
     });
     this.pieces.forEach((p, i) => { p.include = main.has(i) || p.volume > biggest * 0.03; });
+  }
+
+  /** Straight cuts first: big flat faces with the same outline, even with some height lost between them. */
+  private matchFaces() {
+    this.progress('Matching cut faces');
+    for (const m of this.candidates()) {
+      const label = this.clusterOf();
+      if (label[m.a] === label[m.b]) continue;
+      if (this.matches.some((x) => x.fa && (x.fa === m.fa || x.fb === m.fb || x.fa === m.fb || x.fb === m.fa))) continue;
+      // Skip turns that would push one part through another.
+      if (!this.seat(m, label)) continue;
+      this.apply(m);
+      this.matches.push(m);
+      this.findJoints();
+    }
+  }
+
+  /** Pegs, sockets, ball joints and curved seams: try the pieces against each other like a puzzle. */
+  private puzzle() {
+    this.solver ??= new PuzzleSolver(this.wasm, this.pieces.map((p) => {
+      const light = simplified(p.solid, 0.03), mesh = fromSolid(light);
+      light.delete();
+      return { mesh, faces: p.faces, hints: p.hints, group: p.group, item: p.item };
+    }));
+    this.solver.progress = this.progress;
+    const hand = this.matches.filter((m) => m.hand);
+    const fixed = hand.map((m): Mate => (m.a < m.b
+      ? { a: m.a, b: m.b, matrix: m.fits[m.pick].matrix, contact: 1, hint: 1 }
+      : { a: m.b, b: m.a, matrix: invRigid(m.fits[m.pick].matrix), contact: 1, hint: 1 }));
+    const { places, mates } = this.solver.solve(this.refused, fixed);
+    const size = (ids: number[]) => ids.reduce((sum, i) => sum + this.pieces[i].volume, 0);
+    const placed = places.flatMap((p, i) => (p ? [i] : [])), before = [...this.mainCluster()];
+    // Straight cuts that already hold more of the model together win.
+    if (placed.length < 2 || placed.length < before.length || (placed.length === before.length && size(placed) <= size(before) * 1.001)) return;
+    const anchor = placed.reduce((m, i) => (this.pieces[i].volume > this.pieces[m].volume ? i : m));
+    const base = mulMat(this.pieces[anchor].home, invRigid(places[anchor]!));
+    for (const p of this.pieces) p.matrix = p.home;
+    for (const i of placed) this.pieces[i].matrix = mulMat(base, places[i]!);
+    this.moved = true;
+    this.matches = [...hand, ...mates.filter((m) => this.pieces[m.a].group !== this.pieces[m.b].group && !hand.some((h) => (h.a === m.a && h.b === m.b) || (h.a === m.b && h.b === m.a))).map((m): Match => {
+      const others = this.solver!.options(m.a, m.b).filter((o) => o.matrix !== m.matrix);
+      return { a: m.a, b: m.b, fits: [m, ...others].map((o) => ({ matrix: o.matrix, score: 1, overlap: 1, lost: 0 })), pick: 0, sure: m.sure, hand: false };
+    })];
+    this.findJoints();
+    // Straight cuts may still add what the puzzle left over.
+    if (this.clusters().length > 1) this.matchFaces();
   }
 
   /**
@@ -345,8 +391,8 @@ export class RejoinSession {
       }
     }
     // Big seams outrank small ones when both fit well: they are harder to match by luck.
-    const largest = Math.max(1, ...found.map((m) => m.fa.area));
-    const rank = (m: Match) => m.fits[0].score + 0.1 * Math.sqrt(m.fa.area / largest);
+    const largest = Math.max(1, ...found.map((m) => m.fa!.area));
+    const rank = (m: Match) => m.fits[0].score + 0.1 * Math.sqrt(m.fa!.area / largest);
     found.sort((x, y) => rank(y) - rank(x));
     for (const m of found) {
       const rival = found.some((o) => o !== m && (o.fa === m.fa || o.fb === m.fb || o.fa === m.fb || o.fb === m.fa) && o.fits[0].score > m.fits[0].score - 0.04);
@@ -406,7 +452,7 @@ export class RejoinSession {
     for (let i = 0; i < Math.min(4, m.fits.length); i++) {
       const fit = m.fits[i];
       for (const back of [0, 0.25, 0.5]) {
-        const n = m.fa.normal;
+        const n = m.fa!.normal;
         const lifted: Fit = { ...fit, matrix: mulMat(moveBy(n.map((x) => x * back) as Vec3), fit.matrix) };
         m.fits[i] = lifted;
         if (this.collides(m, i, label)) { m.fits[i] = fit; continue; }
@@ -436,7 +482,7 @@ export class RejoinSession {
         const sa = place(a);
         const hit = boxesMeet(sa, sb, 0) ? overlapVolume(sa, sb) : 0;
         sa.delete();
-        if (hit > Math.min(0.04 * Math.min(this.pieces[a].volume, this.pieces[b].volume), Math.max(1, m.fa.area * 0.1))) { sb.delete(); return true; }
+        if (hit > Math.min(0.04 * Math.min(this.pieces[a].volume, this.pieces[b].volume), Math.max(1, m.fa!.area * 0.1))) { sb.delete(); return true; }
       }
       sb.delete();
     }
@@ -470,9 +516,9 @@ export class RejoinSession {
   }
 
   /** B's mesh and tree stay put; A is moved into B's coordinates. */
-  private contact(a: number, b: number) {
+  private contact(a: number, b: number, reach = this.reach) {
     const rel = mulMat(invRigid(this.pieces[b].matrix), this.pieces[a].matrix);
-    return findContact(transformMesh(this.pieces[a].mesh, rel), this.pieces[b].mesh, this.tree(b), this.reach);
+    return findContact(transformMesh(this.pieces[a].mesh, rel), this.pieces[b].mesh, this.tree(b), reach);
   }
 
   /** Find every place where pieces meet in their current positions. */
@@ -493,14 +539,15 @@ export class RejoinSession {
         for (const { fa, fb, seam } of seams) {
           push({ a, b, fa, fb, gap: seam.gap, area: seam.shared, at: seam.frame.center, axis: seam.frame.normal, match });
         }
-        if (seams.length || !boxesMeet(placed[a], placed[b], this.reach)) continue;
+        const plug = match && !match.fa;
+        if (seams.length || !boxesMeet(placed[a], placed[b], plug ? PLAY : this.reach)) continue;
         // No flat faces meet: look for curved contact, or pieces that overlap on purpose (inlays).
         const shared = overlapVolume(placed[a], placed[b]);
         const small = Math.min(pa.volume, pb.volume);
         // Files saved with every part at the origin overlap by accident; that is not a joint.
-        if (pa.group !== pb.group && shared > small * SUNK) continue;
-        const c = this.contact(a, b);
-        if (!c && shared < 0.01) continue;
+        if (!plug && pa.group !== pb.group && shared > small * SUNK) continue;
+        const c = this.contact(a, b, plug ? PLAY : this.reach);
+        if (!plug && !c && shared < 0.01) continue;
         const box = solidBounds(placed[a]), other = solidBounds(placed[b]);
         const at = [0, 1, 2].map((k) => (Math.max(box.min[k], other.min[k]) + Math.min(box.max[k], other.max[k])) / 2) as Vec3;
         push({ a, b, gap: c?.gap ?? 0, area: c?.area ?? 0, at, axis: [0, 0, 1], sunk: shared, match });
@@ -515,15 +562,21 @@ export class RejoinSession {
     const out: { fa: FlatFace; fb: FlatFace; seam: FlatSeam }[] = [];
     // A hand-picked face may be too small to be in the usual list.
     const extra = (p: Piece, f?: FlatFace) => (f && !p.faces.includes(f) ? [...p.faces, f] : p.faces);
-    const mine = match && (match.a === a ? [match.fa, match.fb] : [match.fb, match.fa]);
+    const mine = match?.fa && (match.a === a ? [match.fa, match.fb] : [match.fb, match.fa]);
     for (const fa of extra(pa, mine?.[0])) {
       for (const fb of extra(pb, mine?.[1])) {
         const seam = flatSeam(this.wasm, fa, pa.matrix, fb, pb.matrix, MAX_FLAT_GAP);
         if (seam) out.push({ fa, fb, seam });
       }
     }
-    // The nearest partner wins: the far side of a thin tab is not a seam.
-    return out.filter((s) => !out.some((o) => o !== s && (o.fa === s.fa || o.fb === s.fb) && Math.abs(o.seam.gap) < Math.abs(s.seam.gap) - 0.3 && o.seam.shared > s.seam.shared * 0.5));
+    // The nearest partner wins: the far side of a thin tab is not a seam, and neither is a gap another piece fills.
+    const filled = (s: (typeof out)[number]) => s.seam.gap > 0.5 && this.pieces.some((c, k) => {
+      if (k === a || k === b) return false;
+      const spot = (f: number) => { const { center, normal } = s.seam.frame; return mapPoint(invRigid(c.matrix), center.map((x, q) => x + normal[q] * s.seam.gap * f) as Vec3); };
+      const holds = [0.25, 0.5, 0.75].filter((f) => this.tree(k).inside(spot(f))).length;
+      return holds >= 2 || c.faces.some((f) => f.area > s.seam.shared * 0.5 && Math.abs(flatSeam(this.wasm, s.fa, pa.matrix, f, c.matrix, 0.3)?.shared ?? 0) > s.seam.shared * 0.5);
+    });
+    return out.filter((s) => !filled(s)).filter((s) => !out.some((o) => o !== s && (o.fa === s.fa || o.fb === s.fb) && Math.abs(o.seam.gap) < Math.abs(s.seam.gap) - 0.3 && o.seam.shared > s.seam.shared * 0.5));
   }
 
   private clusterOf(): number[] {
@@ -589,8 +642,9 @@ export class RejoinSession {
           }
         }
         // Everything else that faces across a small gap: curved cuts, connector walls, inlays.
-        if (!this.near(a, b, this.reach)) continue;
-        const c = this.contact(a, b);
+        const reach = match && !match.fa ? Math.max(PLAY, this.reach) : this.reach;
+        if (!this.near(a, b, reach)) continue;
+        const c = this.contact(a, b, reach);
         const f = c && fillContact(wasm, c);
         if (f) {
           parts.push(f.transform(this.pieces[b].matrix as never));
@@ -687,7 +741,7 @@ function separate(wasm: ManifoldToplevel, solid: Manifold): Manifold[] {
 
 const matchable = (p: Piece) => [...p.combined, ...p.faces];
 
-const matchKey = (m: Match) => [`${m.a}@${m.fa.center.map((x) => x.toFixed(2))}`, `${m.b}@${m.fb.center.map((x) => x.toFixed(2))}`].sort().join('|');
+const matchKey = (m: Match) => [`${m.a}@${m.fa!.center.map((x) => x.toFixed(2))}`, `${m.b}@${m.fb!.center.map((x) => x.toFixed(2))}`].sort().join('|');
 
 function shellVolume(m: TriMesh, tris: number[]): number {
   const p = m.positions, o = m.indices[tris[0] * 3] * 3;
