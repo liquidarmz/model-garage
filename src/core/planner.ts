@@ -217,7 +217,7 @@ export class Planner {
     this.progress(`Fitting it on the ${printer.name}`);
     // A figure belongs on its feet: only turn it when that saves a lot or makes it a good deal bigger.
     const best = this.arrange(printer, set, 'whole') ?? this.shrink(printer, set), stand = this.standing(printer, set);
-    const plan = stand && best && stand.scale >= best.scale * 0.8 && score(stand, 'balanced') < score(best, 'balanced') * 1.3 ? stand : best ?? stand;
+    const plan = stand && best && stand.scale >= best.scale * 0.8 && score(stand, 'balanced') < Math.max(score(best, 'balanced') * 1.3, score(best, 'balanced') + 4) ? stand : best ?? stand;
     if (plan && loose && this.beside) {
       const all = this.fitColors(this.beside, printer);
       const poses = all.parts.map((p, i): Pose => {
@@ -430,7 +430,7 @@ export class Planner {
       const tight = bestFit(p.hull, m.rot, space.map((v) => v / (k * grow)) as Vec3);
       const list = still ? [0] : [...new Set([tight.yaw, tight.yaw + 90, ...TURNS])];
       const turns = list.map((y) => footprint(p, m, m.rot, y, k, grow));
-      items.push({ turns, colors: this.mask(m), supports: m.support.overhang > 15 });
+      items.push({ turns, colors: this.mask(m), supports: m.support.overhang > 15, tall: m.layers.colors.length * this.h });
       yaws.push(list);
     }
     return { items, yaws };

@@ -50,8 +50,8 @@ export function AssemblePanel() {
   return (
     <div className="panel-body">
       <div>
-        <h2>{placed === pieces.length ? `All ${pieces.length} pieces fit together` : `${placed} of ${pieces.length} pieces fit together`}</h2>
-        <p className="muted">Turn the model to check it. If it looks right, make it one piece.</p>
+        <h2>{guesses.length ? `Best guess: ${placed} of ${pieces.length} pieces placed` : placed === pieces.length ? `All ${placed} pieces fit together` : `${placed} of ${pieces.length} pieces fit together`}</h2>
+        <p className="muted">{guesses.length ? 'Some joints were hard to read. Turn the model and check it before you make it one piece.' : 'Turn the model to check it. If it looks right, make it one piece.'}</p>
       </div>
 
       <button className="primary big wide" disabled={!!busy || on.length < 2 || homeless > 0} onClick={() => void fuse()}>Make it one piece</button>

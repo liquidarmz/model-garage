@@ -163,6 +163,8 @@ export class RejoinSession {
     const lone = items.length === 1 && items[0].parts.length === 1;
     this.palette = items.find((i) => i.palette)?.palette ?? null;
     const total = items.reduce((n, i) => n + i.parts.length, 0);
+    const crowd = (n: number) => { if (n > 60) throw new Error(`This has ${n} pieces. Up to 60 can be put together at a time.`); };
+    crowd(total);
     let done = 0;
     for (const [n, item] of items.entries()) {
       // One object holding several loose shells: treat each shell as a piece.
@@ -190,7 +192,7 @@ export class RejoinSession {
       group++;
     }
     if (this.pieces.length < 2) throw new Error('There is only one piece here, so there is nothing to rejoin.');
-    if (this.pieces.length > 60) throw new Error(`This has ${this.pieces.length} pieces. Rejoin handles up to 60 at a time.`);
+    crowd(this.pieces.length);
     this.begin();
     if (this.scattered()) await this.solve().prepare(this.crew);
     this.finish();
@@ -214,8 +216,8 @@ export class RejoinSession {
   }
 
   private add(name: string, group: number, source: number, item: number, solid: Manifold, notes: string[], hints?: PlaceHints) {
-    // Sculpts come far finer than any nozzle; drop what is under a hundredth of a millimeter.
-    if (solid.numTri() > DENSE) { const thin = solid.simplify(0.01); solid.delete(); solid = thin; }
+    // Sculpts come far finer than any nozzle; drop what is under a few thousandths of a millimeter.
+    if (solid.numTri() > DENSE) { const thin = solid.simplify(0.003); solid.delete(); solid = thin; }
     const mesh = fromSolid(solid);
     const finder = new FaceFinder(mesh);
     const faces = finder.all(3);
@@ -390,13 +392,14 @@ export class RejoinSession {
       const same = planes.find((p) => dot(p.n, n) > 0.9995);
       if (same) same.area += area; else planes.push({ n, d: dot(n, at), area });
     }
+    const all = planes.reduce((sum, p) => sum + p.area, 0);
     const [now, ...rest] = planes, tries = [now, ...rest.sort((a, b) => b.area - a.area).slice(0, 24)], touch = tries.map(() => 0);
     for (const m of meshes) for (let t = 0; t < m.indices.length / 3; t++) {
       const { n, area } = face(m, t);
       tries.forEach((p, i) => { if (dot(n, p.n) > 0.996 && [0, 1, 2].every((k) => dot(p.n, corner(m, t, k)) > p.d - 0.5)) touch[i] += area; });
     }
     const best = touch.indexOf(Math.max(...touch)), pick = tries[best];
-    if (!best || touch[best] < pick.area * 0.25 || touch[best] < touch[0] * 4) return;
+    if (!best || touch[best] < Math.max(pick.area * 0.25, all * 0.01) || touch[best] < touch[0] * 4) return;
     const down = pick.n, u = normalize(Math.abs(down[0]) < 0.9 ? cross(down, [1, 0, 0]) : cross(down, [0, 1, 0])), up = down.map((v) => -v) as Vec3, w = cross(up, u);
     const turn: Mat4 = [u[0], w[0], up[0], 0, u[1], w[1], up[1], 0, u[2], w[2], up[2], 0, 0, 0, 0, 1];
     for (const i of [...ids, ...along]) this.pieces[i].matrix = mulMat(turn, this.pieces[i].matrix);

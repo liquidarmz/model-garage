@@ -36,7 +36,7 @@ Tried on real files:
 
 | Goes together right | Partly | Wrong or not possible |
 | --- | --- | --- |
-| Majora's Mask, Dr. Doom helmet, POP figure, Biggie, ODB, Weezy, HeiHei, Road Runner, Pigeon, Mario hat, World Cup trophy, phone stand | Grogu (hands and nails stay loose) | Iron Man mask of 18 thin plates, Iron Doom, Katana, Vegeta (75 pieces, the limit is 60) |
+| Majora's Mask, Dr. Doom helmet, POP figure, Biggie, ODB, Weezy, HeiHei, Road Runner, Pigeon, Mario hat, World Cup trophy, phone stand | Grogu (hands and nails stay loose) | Iron Man mask of 18 thin plates and Katana (the app calls these a best guess), Iron Doom (left apart), Vegeta (75 pieces, the limit is 60) |
 
 Limits: thin plates and pieces that only meet edge to edge give the solver too little to go on; join those by hand. Up to 30 pieces are tried against each other.
 
@@ -137,6 +137,17 @@ tests/          Vitest suite
 ```
 
 ## Tested
+
+Fused models, downloaded from the app for a P2S and sliced in Bambu Studio 2.9.2. Not printed yet.
+
+| Model | Pieces | Size | App's estimate | Sliced |
+| --- | --- | --- | --- | --- |
+| ODB | 6 | 59% | 52.8 h | 51.1 h, 953 g |
+| Road Runner | 15 | 72% | 52 h | 49.5 h, 933 g |
+| Majora's Mask | 4 | 67% | 58.3 h | 55.4 h, 870 g |
+| HeiHei | 10 | 100% | 21.5 h | 21.1 h, 433 g |
+
+Most of that time and filament is color changes: ODB itself is 375 g.
 
 Planner exports sliced for real, in Bambu Studio 2.9.2 on Linux with the same settings on both sides of a row: 0.4 mm nozzle and the standard profile unless the row says otherwise. None of these has been printed yet. The mask was also sliced for a P2S scaled to 83% (140 h estimated, 144 h sliced) and recut into four (178 h and 178 h).
 

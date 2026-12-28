@@ -80,6 +80,11 @@ describe('nesting', () => {
     const p = part(245, 245, 10), f = footprint(p, measure(p, UPRIGHT, 0.2), UPRIGHT, 0, 1);
     expect(pack([{ turns: [f], colors: 1 }], printer('bambu-p2s'))?.plates).toBe(1);
     expect(pack([{ turns: [f], colors: 3 }], printer('bambu-p2s'))).toBeNull();
+    // A tall print gets a deeper prime tower, which has to stay on the plate.
+    const small = { nx: 20, ny: 20, cells: new Uint8Array(400).fill(1) };
+    const top = (tall: number) => pack([{ turns: [small], colors: 3, tall }], printer('bambu-p2s'))!.towers[0]![1];
+    expect(top(250) + 43).toBeLessThan(256);
+    expect(top(50)).toBeGreaterThan(top(250));
   });
 });
 
