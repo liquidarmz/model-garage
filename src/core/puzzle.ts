@@ -97,7 +97,7 @@ export class PuzzleSolver {
     const [p, q] = [size(A), size(B)];
     return Math.abs(A.each / B.each - 1) < 0.03 && p.every((v, k) => Math.abs(v / q[k] - 1) < 0.05);
   }
-  private known = new Map<string, { contact: number; clash: number }>();
+  private known = new Map<string, { contact: number; clash: number; lock: number }>();
   private mates: Mate[] | null = null;
   progress: (label: string) => void = () => {};
 
@@ -173,27 +173,30 @@ export class PuzzleSolver {
       // A quick look rules out most of them.
       if (this.measure(a, b, t, 220, 1.2, 220).clash > 0.2) continue;
       const r = this.measure(a, b, t, 900, 1.2, 700);
-      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: fit(r) * trust(this.hint(t, turns)) });
+      if (r.contact >= LEAST * 0.5 && r.clash < 0.12) rough.push({ t, value: fit(r, true) * trust(this.hint(t, turns)) });
     }
     const tried: Mat4[] = [];
-    for (const { t, value } of rough.sort((x, y) => y.value - x.value)) {
-      if (tried.length >= 14 || value < rough[0].value * 0.2) break;
+    for (const { t, value: guess } of rough.sort((x, y) => y.value - x.value)) {
+      if (tried.length >= 14 || guess < rough[0].value * 0.2) break;
       if (tried.some((o) => near(o, t, this.pts[b]))) continue;
       tried.push(t);
       // Snug parts can settle too deep; then a gentler nudge, or none, is the better place.
-      let matrix = t, m = { contact: 0, clash: 1 };
+      let matrix = t, m: Fitting = { contact: 0, clash: 1, lock: 0 };
       for (const next of [() => this.settle(a, b, t), () => this.settle(a, b, t, 0.5), () => t]) {
         matrix = next();
         m = this.measure(a, b, matrix);
         if (m.contact >= LEAST && m.clash <= allowed(this.hint(matrix, turns))) break;
-        m = { contact: 0, clash: 1 };
+        m = { contact: 0, clash: 1, lock: 0 };
       }
       if (!m.contact) continue;
       // Turns nobody chose are only a slight reason to believe a fit.
       const hint = this.hint(matrix, turns) * (told ? 1 : 0.9);
-      if (!(hint > 0.97) && this.leaning(a, b, matrix)) continue;
+      const flat = this.flush(a, b, matrix);
+      if (hint <= 0.97 && flat !== null && flat < 0.6) continue;
+      // The file's own placement, or two cut faces with the same outline, need no peg to prove they belong.
+      const value = fit(m, hint > 0.97 || (flat ?? 0) > 0.85);
       const same = good.find((g) => near(g.matrix, matrix, this.pts[b]));
-      if (same) { if (fit(m) > same.contact) Object.assign(same, { matrix, contact: fit(m), hint }); } else good.push({ a, b, matrix, contact: fit(m), hint });
+      if (same) { if (value > same.contact) Object.assign(same, { matrix, contact: value, hint }); } else good.push({ a, b, matrix, contact: value, hint });
     }
     // Keep a few turns for each spot, so one round socket cannot crowd out the others.
     const kept: Mate[] = [], mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3;
@@ -204,8 +207,8 @@ export class PuzzleSolver {
     return kept;
   }
 
-  /** One flat face lying on part of a bigger one proves nothing: any two boxes do that. */
-  private leaning(a: number, b: number, m: Mat4): boolean {
+  /** For pieces that only touch along one flat face: the share of the bigger face that is covered. Null for any other touch. */
+  private flush(a: number, b: number, m: Mat4): number | null {
     const A = this.pts[a], B = this.pts[b], step = 3, sum = [0, 0, 0], mid = [0, 0, 0], seen: Vec3[] = [];
     for (let s = 0; s < B.count; s += step) {
       const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
@@ -217,12 +220,12 @@ export class PuzzleSolver {
       for (let k = 0; k < 3; k++) { sum[k] += n[k]; mid[k] += q[k]; }
     }
     const long = Math.hypot(...sum);
-    if (!seen.length || long < seen.length * 0.8) return false;
+    if (!seen.length || long < seen.length * 0.8) return null;
     const n = sum.map((v) => v / long) as Vec3;
-    if (seen.filter((x) => dot(x, n) > 0.97).length < seen.length * 0.93) return false;
+    if (seen.filter((x) => dot(x, n) > 0.97).length < seen.length * 0.93) return null;
     const c = mid.map((v) => v / seen.length) as Vec3, back = invRigid(m), contact = seen.length * step * B.each;
     const face = (i: number, at: Vec3, dir: Vec3) => Math.max(0, ...this.pieces[i].faces.filter((f) => dot(f.normal, dir) > 0.97 && Math.abs(dot(f.normal, at) - dot(f.normal, f.center)) < 1).map((f) => f.area));
-    return contact < 0.6 * Math.max(face(a, c, n.map((x) => -x) as Vec3), face(b, mapPoint(back, c), mapDir(back, n)));
+    return contact / Math.max(1, contact, face(a, c, n.map((x) => -x) as Vec3), face(b, mapPoint(back, c), mapDir(back, n)));
   }
 
   private hint(m: Mat4, turns: Mat4[]): number {
@@ -244,7 +247,7 @@ export class PuzzleSolver {
         for (const next of [() => at, () => this.settle(a, b, at)]) {
           const matrix = next(), m = this.measure(a, b, matrix), hint = this.hint(matrix, turns);
           if (m.contact < LEAST || m.clash > allowed(hint)) continue;
-          good.push({ a, b, matrix, contact: fit(m), hint, ball: true });
+          good.push({ a, b, matrix, contact: fit(m, true), hint, ball: true });
           return true;
         }
         return false;
@@ -288,19 +291,19 @@ export class PuzzleSolver {
   }
 
   /** Mated surface of B on A, and the share of B's surface buried inside A (or A's in B, if worse). */
-  private measure(a: number, b: number, m: Mat4, count = 7000, touch = TOUCH, look = 1800): { contact: number; clash: number } {
+  private measure(a: number, b: number, m: Mat4, count = 7000, touch = TOUCH, look = 1800): Fitting {
     const key = `${a}:${b}:${count}:${m.map((x, i) => x.toFixed(i > 11 ? 2 : 4)).join()}`;
     const known = this.known.get(key);
     if (known) return known;
     const one = this.oneWay(a, b, m, count, touch), back = this.oneWay(b, a, invRigid(m), Math.min(count, look), touch);
-    const r = { contact: one.contact, clash: Math.max(one.clash, back.clash) };
+    const r = { contact: one.contact, clash: Math.max(one.clash, back.clash), lock: one.lock };
     this.known.set(key, r);
     return r;
   }
 
   private oneWay(a: number, b: number, m: Mat4, count: number, touch: number) {
     const A = this.pts[a], B = this.pts[b], step = Math.max(1, Math.floor(B.count / count));
-    let mated = 0, deep = 0, looked = 0, i = 0;
+    let mated = 0, deep = 0, looked = 0, i = 0, xx = 0, yy = 0, zz = 0, xy = 0, xz = 0, yz = 0;
     for (let s = 0; s < B.count; s += step, i++) {
       const o = s * 3, x = B.p[o], y = B.p[o + 1], z = B.p[o + 2];
       const q: Vec3 = [m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14]];
@@ -317,12 +320,12 @@ export class PuzzleSolver {
         const n = B.n, t = h.tri * 3;
         const nx = m[0] * n[o] + m[4] * n[o + 1] + m[8] * n[o + 2], ny = m[1] * n[o] + m[5] * n[o + 1] + m[9] * n[o + 2], nz = m[2] * n[o] + m[6] * n[o + 1] + m[10] * n[o + 2];
         const facing = nx * A.tn[t] + ny * A.tn[t + 1] + nz * A.tn[t + 2];
-        if (facing < -0.8) mated++;
+        if (facing < -0.8) { mated++; xx += nx * nx; yy += ny * ny; zz += nz * nz; xy += nx * ny; xz += nx * nz; yz += ny * nz; }
         // Two surfaces running together the same way: the pieces are on top of each other.
         else if (checks && facing > 0.9 && A.tree.inside([q[0] - nx, q[1] - ny, q[2] - nz])) deep++;
       }
     }
-    return { contact: mated * step * B.each, clash: looked ? deep / looked : 0 };
+    return { contact: mated * step * B.each, clash: looked ? deep / looked : 0, lock: mated ? held([xx, yy, zz, xy, xz, yz].map((v) => v / mated)) : 0 };
   }
 
   /** Nudge B so its surface rests against A's: pegs center in their sockets, faces meet. */
@@ -333,7 +336,7 @@ export class PuzzleSolver {
       const reach = pass < 4 ? near * 2 : near;
       const M = Array.from({ length: 6 }, () => new Array(7).fill(0)), c = mapPoint(m, B.min.map((v, k) => (v + B.max[k]) / 2) as Vec3);
       let used = 0;
-      for (let s = 0; s < B.count; s += pass < 4 ? 9 : 4) {
+      for (let s = 0; s < B.count; s += pass < 4 ? 5 : 2) {
         const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
         if ([0, 1, 2].some((k) => q[k] < A.min[k] - reach || q[k] > A.max[k] + reach)) continue;
         const h = A.zones.at(q[0], q[1], q[2]) ? null : A.tree.closest(q[0], q[1], q[2], reach);
@@ -390,7 +393,7 @@ export class PuzzleSolver {
               const r = this.measure(a, b, against(i), 2400, TOUCH, 900);
               // The pair's own fit was already judged when it was found.
               if (i !== old && r.clash > CLASH) ok = false;
-              if (r.contact > LEAST * 0.5) gain += fit(r) * (twins[a][b] ? 0.15 : 1);
+              if (i === old || r.contact > LEAST * 0.5) gain += (i === old ? m.contact : fit(r)) * (twins[a][b] ? 0.15 : 1);
             }
             if (!ok) continue;
             const places = s.places.slice();
@@ -412,6 +415,15 @@ export class PuzzleSolver {
   }
 }
 
+/** Smallest spread of the contact's directions: 0 for a flat or gently curved touch that can slide away, up to 1/3 for a peg in its socket. */
+function held([a, b, c, d, e, f]: number[]): number {
+  const t = (a + b + c) / 3, p = Math.sqrt(((a - t) ** 2 + (b - t) ** 2 + (c - t) ** 2 + 2 * (d * d + e * e + f * f)) / 6);
+  if (p < 1e-9) return t;
+  const [x, y, z, u, v, w] = [a - t, b - t, c - t, d, e, f].map((k) => k / p);
+  const det = x * (y * z - w * w) - u * (u * z - w * v) + v * (u * w - y * v);
+  return Math.max(0, t + 2 * p * Math.cos(Math.acos(Math.max(-1, Math.min(1, det / 2))) / 3 + (2 * Math.PI) / 3));
+}
+
 /** A ball that fits its socket is no coincidence, however small. */
 const worth = (m: Mate) => (m.contact + (m.ball ? 400 : 0)) * trust(m.hint);
 
@@ -419,8 +431,9 @@ const worth = (m: Mate) => (m.contact + (m.ball ? 400 : 0)) * trust(m.hint);
 const trust = (hint: number) => 1 + 0.15 * hint + (hint > 0.97 ? 0.5 : 0);
 /** Such joints may also be drawn deeper into each other, like a boot in a trouser leg. */
 const allowed = (hint: number) => (hint > 0.97 ? 0.1 : CLASH);
-/** Mated surface, worth less the more the pieces run into each other. */
-const fit = (m: { contact: number; clash: number }) => m.contact * Math.max(0.1, 1 - 8 * m.clash);
+interface Fitting { contact: number; clash: number; lock: number }
+/** Mated surface, worth less the more the pieces run into each other, and little when they can slide off each other. */
+const fit = (m: Fitting, sure = false) => m.contact * Math.max(0.1, 1 - 8 * m.clash) * (sure ? 1 : Math.max(0.15, Math.min(1, m.lock / 0.07)));
 
 /** Angle between two turns, radians. */
 function angle(m: Mat4, o: Mat4): number {
