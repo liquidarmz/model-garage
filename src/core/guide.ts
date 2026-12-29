@@ -9,6 +9,8 @@ export interface Rules {
   clash(a: number, b: number, from: Mat4): number;
   /** How convincing a joint is from its shape alone. */
   worth(m: Mate): number;
+  /** Whether two joints put the pieces in all but the same place. */
+  same?(m: Mate, o: Mate): boolean;
 }
 
 export interface Guided {
@@ -31,6 +33,9 @@ export const CLEAR = 0.6;
  * whose shape fits worse than the one it replaces, and more again when the shapes were sure.
  */
 const SPEAKS = 0.2, DOUBT = 0.25, SURE = 0.12;
+/** And more for leaving a joint whose surfaces were plainly made for each other. */
+const TELLING = 0.25;
+const telling = (m: Mate) => (m.ball ? 1 : Math.max(m.keyed ?? 0, m.held ?? 0) * (m.snug ?? 0));
 /** Fewer changed spots than this could be noise. */
 const SPOTS = 30;
 /** How much better the whole picture must agree before a large part is turned. */
@@ -100,10 +105,10 @@ export function followPictures(judges: PictureJudge[], size: number[], start: (M
       if (cut?.exact) continue;
       const doubt = cut ? Math.max(0, 1 - rules.worth(m) / Math.max(1e-6, rules.worth(cut))) : 0;
       // A head or a pair of legs changes the whole outline, and with it where the picture seems taken from.
-      if (was && [...side].reduce((v, i) => v + size[i], 0) > whole * 0.12) { if (!round && (!cut || (cut.a === m.a && cut.b === m.b))) big.push({ places: next, mate: m, cut, side, need: BIG + BIG * doubt + (cut?.sure ? BIG / 2 : 0), quick: 0 }); continue; }
-      const need = SPEAKS + DOUBT * doubt + (cut?.sure ? SURE : 0), said = heard(places, next, views);
+      if (was && [...side].reduce((v, i) => v + size[i], 0) > whole * 0.12) { if (!round && (!cut || (cut.a === m.a && cut.b === m.b))) big.push({ places: next, mate: m, cut, side, need: BIG + BIG * doubt + (cut?.sure ? BIG / 2 : 0) + (cut ? BIG * 2 * telling(cut) : 0), quick: 0 }); continue; }
+      const need = SPEAKS + DOUBT * doubt + (cut?.sure ? SURE : 0) + (cut ? TELLING * telling(cut) : 0), said = heard(places, next, views);
       // Even a small piece in the wrong place can fool the eye about where the picture was taken from.
-      if (!round && was && cut && !cut.sure && cut.a === m.a && cut.b === m.b && doubt < 0.5) unsure.push({ places: next, mate: m, cut, side, need: BIG * 1.5 + BIG * doubt, quick: 0 });
+      if (!round && was && cut && !cut.sure && cut.a === m.a && cut.b === m.b && doubt < 0.5) unsure.push({ places: next, mate: m, cut, side, need: BIG * 1.5 + BIG * doubt + BIG * 2 * telling(cut), quick: 0 });
       if (said.gain > need * 0.6 && said.spots >= SPOTS) tries.push({ places: next, mate: m, cut, side, need, quick: said.gain * Math.sqrt(said.spots) });
     }
     tries.sort((a, b) => b.quick - a.quick);
@@ -138,7 +143,7 @@ export function followPictures(judges: PictureJudge[], size: number[], start: (M
   }
   // Nothing recognizable, nothing learned.
   if (now < CLEAR) return { settled: [], places: start, mates: used, views: every(), moved: [], before, after: now };
-  const settled = mates.filter((m) => !m.sure && !m.exact && all.filter((o) => o !== m && o.a === m.a && o.b === m.b).every((o) => {
+  const settled = mates.filter((m) => !m.sure && !m.exact && all.filter((o) => o !== m && o.a === m.a && o.b === m.b && !rules.same?.(o, m)).every((o) => {
     const f = !branch(m.b, m.a).side.has(anchor) ? m.b : m.a, { side, next } = swap(f === m.b ? m.a : m.b, f, o);
     const said = heard(next, places, views);
     return !fits(next, side) || (said.gain > SPEAKS && said.spots >= SPOTS);

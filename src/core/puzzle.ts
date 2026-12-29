@@ -466,9 +466,11 @@ export class PuzzleSolver {
     const good: Mate[] = [];
     for (const x of ends(a)) for (const y of ends(b)) {
       if (x.kind === y.kind) continue;
-      const off = Math.abs(Math.log(x.area / y.area));
-      if (off > 0.12) continue;
-      const keyed = Math.min(1, x.area / 100) * (1 - off / 0.2), base = aim(y.normal, x.normal.map((v) => -v) as Vec3);
+      const off = Math.abs(Math.log(x.area / y.area)), [peg, hole] = x.kind === 'peg' ? [x, y] : [y, x];
+      // The floor of a sculpted socket may be broken up; then only the piece's main peg gets to try it, and the shapes decide.
+      const rough = off > 0.12 && peg.area > 60 && hole.area < peg.area && hole.area > peg.area * 0.5 && peg === ends(x === peg ? a : b)[0];
+      if (off > 0.12 && !rough) continue;
+      const keyed = rough ? 0 : Math.min(1, x.area / 100) * (1 - off / 0.2), base = aim(y.normal, x.normal.map((v) => -v) as Vec3);
       const found: { matrix: Mat4; value: number }[] = [];
       for (let k = 0; k < 36; k++) {
         const turn = mulMat(turnAbout(x.normal, (k * Math.PI) / 18, [0, 0, 0]), base), q = mapPoint(turn, y.center);
@@ -550,7 +552,9 @@ export class PuzzleSolver {
       const matrix = this.settle(x, y, rough), m = this.measure(x, y, matrix);
       best = Math.max(best, value(matrix));
       if (m.clash > 0.05 || m.contact < LEAST || good.some((g) => near(flip ? invRigid(g.matrix) : g.matrix, matrix, this.pts[y]))) continue;
-      good.push({ a, b, matrix: flip ? invRigid(matrix) : matrix, contact: fit(m) * Math.min(1, 0.5 + m.lock / 0.2), hint: 0, firm: m.lock > 0.07 });
+      const contact = fit(m) * Math.min(1, 0.5 + m.lock / 0.2);
+      // Two flat sides laid together are no imprint.
+      if (contact > LEAST * 0.5) good.push({ a, b, matrix: flip ? invRigid(matrix) : matrix, contact, hint: 0, firm: m.lock > 0.07 });
     }
     return good;
   }
@@ -670,6 +674,11 @@ export class PuzzleSolver {
     return m;
   }
 
+  /** Two joints that put the pieces in all but the same place. */
+  same(m: Mate, o: Mate): boolean {
+    return m.a === o.a && m.b === o.b && near(m.matrix, o.matrix, this.pts[m.b], 2);
+  }
+
   /** A small piece may have taken a spot early on that another one needs: let them trade places when the whole gains by it. */
   private improve(places: (Mat4 | null)[], used: Mate[], mates: Mate[], twins: boolean[][]): { places: (Mat4 | null)[]; used: Mate[] } {
     const n = places.length, area = (i: number) => this.pts[i].each * this.pts[i].count, whole = this.pieces.reduce((v, _, i) => v + area(i), 0);
@@ -775,7 +784,7 @@ export class PuzzleSolver {
     best = { ...best, ...this.improve(best.places, best.used, mates, twins) };
     return {
       places: best.places,
-      mates: best.used.map((m) => ({ ...m, sure: m.exact || m.hint > 0.97 || (!!m.firm && !mates.some((o) => o !== m && o.a === m.a && o.b === m.b && worth(o) > worth(m) * 0.93)) })),
+      mates: best.used.map((m) => ({ ...m, sure: m.exact || m.hint > 0.97 || (!!m.firm && !mates.some((o) => o !== m && o.a === m.a && o.b === m.b && worth(o) > worth(m) * 0.93 && !this.same(o, m))) })),
     };
   }
 }

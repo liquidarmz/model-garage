@@ -2,7 +2,9 @@ import type { Mate, PuzzleCrew } from './puzzle';
 
 /** Shares the pairs out over a few workers, each with its own copy of the pieces. */
 export const crew: PuzzleCrew = (pieces, pairs, found) => new Promise((resolve, reject) => {
-  const count = Math.min(pairs.length, 6, Math.max(1, (navigator.hardwareConcurrency || 4) - 2));
+  // Each helper keeps its own copy, so big models get fewer of them.
+  const size = pieces.reduce((n, p) => n + p.mesh.indices.length / 3, 0);
+  const count = Math.min(pairs.length, size > 2e6 ? 4 : 8, Math.max(1, (navigator.hardwareConcurrency || 4) - 1));
   const workers: Worker[] = [];
   let next = 0, left = pairs.length;
   const stop = (err?: unknown) => {

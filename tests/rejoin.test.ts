@@ -143,7 +143,7 @@ describe('rejoin', { timeout: 60_000 }, () => {
     expect(st.joints.length).toBe(1);
     expect(st.joints[0].sure).toBe(false); // several faces match equally well
     st = s.edit({ kind: 'reject', joint: st.joints[0].id });
-    for (let i = 0; i < 12 && st.joints.length; i++) st = s.edit({ kind: 'reject', joint: st.joints[0].id });
+    for (let i = 0; i < 40 && st.joints.length; i++) st = s.edit({ kind: 'reject', joint: st.joints[0].id });
     expect(st.joints.length).toBe(0);
     st = s.edit({ kind: 'mate', a: 0, pa: [10, 15, 10], b: 1, pb: [210, 15, 0] });
     expect(st.joints[0].how).toBe('hand');

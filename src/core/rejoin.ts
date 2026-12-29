@@ -341,7 +341,7 @@ export class RejoinSession {
     const slots = this.pieces.map((p) => p.slot);
     const dots = dotted(this.pieces.map((p, i) => (slots[i] === undefined ? p.mesh : { ...p.mesh, colors: new Uint8Array(p.mesh.indices.length / 3).fill(slots[i]!) })));
     const looks = pictures.map((p) => readPicture(p.image, p.crop)), judges = looks.map((l) => new PictureJudge(l, dots, this.palette ?? []));
-    const r = followPictures(judges, this.pieces.map((p) => p.volume), places, used, allowed, { clash: (a, b, m) => solver.clash(a, b, m), worth: (m) => solver.worth(m) }, this.progress);
+    const r = followPictures(judges, this.pieces.map((p) => p.volume), places, used, allowed, { clash: (a, b, m) => solver.clash(a, b, m), worth: (m) => solver.worth(m), same: (m, o) => solver.same(m, o) }, this.progress);
     if (r.moved.length || r.settled.length) {
       if (r.moved.length) this.before ??= { matrices: this.pieces.map((p) => p.matrix), include: this.pieces.map((p) => p.include), matches: this.matches.map((m) => ({ ...m })) };
       r.places.forEach((m, i) => { if (m) { this.pieces[i].matrix = m; if (r.moved.includes(i)) this.pieces[i].include = true; } });

@@ -6,8 +6,9 @@ Masks and figurines often come split into parts so they fit a bed or print more 
 
 1. **Drop the file.** 3MF, STL, OBJ or PLY, or several files at once.
 2. **Watch the pieces go together.** Turn the model to check it. Joints that could go more than one way are listed; click one to try the next fit.
-3. **Make it one piece.** Seams, sockets and old connector holes are filled. Paint and filament colors stay, and you can change the color of any piece.
-4. **Download for Bambu Studio**, already placed on your printer's plate. If full size does not fit, it is shrunk to the biggest size that does, and the other ways to print it are one click away.
+3. **Add a picture if you have one.** A photo or screenshot of the finished model, with or right after the file. The pieces are checked against it, and the 3D view turns to the same angle so you can compare them side by side. One picture is enough.
+4. **Make it one piece.** Seams, sockets and old connector holes are filled. Paint and filament colors stay, and you can change the color of any piece.
+5. **Download for Bambu Studio**, already placed on your printer's plate. If full size does not fit, it is shrunk to the biggest size that does, and the other ways to print it are one click away.
 
 Files that are really a set or a kit are left alone.
 
@@ -22,21 +23,23 @@ npm test         # geometry, cutting, connectors, 3MF round-trip
 npm run build    # static site in dist/
 ```
 
-Everything runs in the browser. Your model file is never uploaded. When you ask Claude for a cut or color plan on the hosted page, pictures of the model and your note are sent to Claude.
+Everything runs in the browser. Your model file and your pictures of it are never uploaded. When you ask Claude for a cut or color plan on the hosted page, pictures of the model and your note are sent to Claude.
 
 ## How the puzzle is solved
 
 1. **Clues in the file.** A Bambu project may remember an assembly view or the coordinates the model was designed in. Those are used as hints, never trusted blindly.
 2. **Flat cuts.** Cut faces are matched by outline, holes, wall slope and color.
 3. **Pegs, sockets, ball joints and curved cuts.** Every pair of pieces is tried against each other from many starting positions. A fit scores by how much surface mates, how little the pieces run into each other, and how well the joint *locks*: a true joint cannot slide, a chance fit can.
-4. **The whole puzzle.** The best arrangement of all pieces together wins, so one lucky pair cannot spoil it. Pairs are tried in parallel workers.
-5. **Fusing.** Gaps, sockets and leftover connector holes are filled, bits that float just off the model are tied on, and stray lumps that touch nothing are left out (it says so).
+4. **Sculpted ends.** Pieces nothing else could place are compared by their relief: a hand that was cut out of a microphone leaves its own imprint there. Surfaces made for each other lie together all over, while chance ones mostly pass a millimeter apart, and that tells them apart.
+5. **The whole puzzle.** The best arrangement of all pieces together wins, so one lucky pair cannot spoil it. Pairs are tried in parallel workers.
+6. **The picture.** The model is found in it by outline and color, the angle it was taken from is worked out, and a piece only moves when the picture clearly speaks for it and the shapes do not firmly object. No AI is involved.
+7. **Fusing.** Gaps, sockets and leftover connector holes are filled, bits that float just off the model are tied on, and stray lumps that touch nothing are left out (it says so).
 
 Tried on real files:
 
 | Goes together right | Partly | Wrong or not possible |
 | --- | --- | --- |
-| Majora's Mask, Dr. Doom helmet, POP figure, Biggie, ODB, Weezy, HeiHei, Road Runner, Pigeon, Mario hat, World Cup trophy, phone stand | Grogu (hands and nails stay loose) | Iron Man mask of 18 thin plates and Katana (the app calls these a best guess), Iron Doom (left apart), Vegeta (75 pieces, the limit is 60) |
+| Majora's Mask, Dr. Doom helmet, POP figure, Biggie, ODB, Weezy, HeiHei, DMX (21 pieces), Road Runner, Pigeon, Mario hat, World Cup trophy, phone stand | Grogu (one fingernail stays loose) | Iron Man mask of 18 thin plates and Katana (the app calls these a best guess), Iron Doom (left apart), Vegeta (75 pieces, the limit is 60) |
 
 Limits: thin plates and pieces that only meet edge to edge give the solver too little to go on; join those by hand. Up to 30 pieces are tried against each other.
 
