@@ -1,9 +1,9 @@
 import type { Manifold } from 'manifold-3d';
 import { toSolid, fromSolid, solidBounds, getKernel, simplified, type Plane } from './geometry';
-import { loadModelItems, type ModelItem } from './loaders';
+import { loadModelItems, packedPictures, type PackedPicture, type ModelItem } from './loaders';
 import { type TriMesh, type MeshHealth, analyzeMesh, shellTriangles, type Vec3 } from './mesh';
 import { puzzleCrew } from './puzzleCrew';
-import { RejoinSession, bestBottom, type MergeReport, type RejoinEdit, type RejoinState } from './rejoin';
+import { RejoinSession, bestBottom, type MergeReport, type PictureReport, type Reference, type RejoinEdit, type RejoinState } from './rejoin';
 import type { PrinterProfile } from './printers';
 import { type SplitPlan, type PlanPreset, type Candidate, suggestPlans, shortlist, completePlan } from './smartcut';
 import { type CutSpec, type CutFace, type BuiltPart, buildParts, sectionAnchor } from './pipeline';
@@ -248,8 +248,10 @@ export class GeometryEngine {
   /** Read files for planning and see whether their pieces belong together. */
   async planOpen(files: { name: string; buffer: ArrayBuffer }[]): Promise<ModelSummary> {
     const items: ModelItem[] = [];
+    this.pictures = [];
     for (const f of files) {
       this.progress(`Reading ${f.name}`);
+      if (/\.3mf$/i.test(f.name)) this.pictures.push(...await packedPictures(f.buffer).catch(() => []));
       const own = await loadModelItems(f.name, f.buffer);
       // Loose files usually hold one nameless part each; the file name says more.
       if (own.length === 1 && files.length > 1) own[0].name = f.name.replace(/\.[^.]+$/, '');
@@ -261,6 +263,7 @@ export class GeometryEngine {
 
   /** The built-in figure, cut into three pieces with pins and laid down any which way, like a split model arrives. */
   async planSample(): Promise<ModelSummary> {
+    this.pictures = [];
     const solid = await sampleFigure(150);
     const cut = (z: number): CutSpec => ({ id: `s${z}`, plane: { normal: [0, 0, 1], offset: z }, anchor: [0, 0, z], neck: 0, reasons: [] });
     const { parts } = await buildParts(solid, [cut(56), cut(105.5)], { ...DEFAULT_CONNECTOR, type: 'pin' });
@@ -280,6 +283,15 @@ export class GeometryEngine {
     return { state: state && { ...state, meshes: p.puzzle.meshes() }, summary: p.summary! };
   }
 
+  /** Pictures that came inside the open file. */
+  async planPictures(): Promise<PackedPicture[]> { return this.pictures.slice(0, 8); }
+
+  /** Compare the assembled pieces with pictures of the finished model, and move what clearly sits differently in them. */
+  async puzzleLook(pictures: Reference[]): Promise<{ state: RejoinState; reports: PictureReport[] }> { return this.needPlanner().puzzle.follow(pictures); }
+
+  /** Put the pieces back the way they were before the pictures moved them. */
+  async puzzleUnlook(): Promise<RejoinState> { return this.needPlanner().puzzle.unfollow(); }
+
   async puzzleEdit(edit: RejoinEdit): Promise<RejoinState> { return this.needPlanner().puzzle.edit(edit); }
 
   async puzzleFuse(palette: string[], reach: number): Promise<{ report: MergeReport; summary: ModelSummary }> {
@@ -294,6 +306,8 @@ export class GeometryEngine {
   async planView(plan: PrintPlan): Promise<PieceView[]> { return this.needPlanner().view(plan); }
 
   async planExport(plan: PrintPlan, printer: PrinterProfile): Promise<Uint8Array> { return this.needPlanner().export(plan, printer); }
+
+  private pictures: PackedPicture[] = [];
 
   private newPlanner(): Planner {
     this.planner?.dispose();
@@ -369,4 +383,4 @@ function toPartData(p: BuiltPart): PartData {
 }
 
 /** Methods callable across the worker boundary. */
-export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose' | 'cutChoices' | 'finishPlan' | 'saveProject' | 'open' | 'export3mf' | 'planOpen' | 'planSample' | 'puzzleSolve' | 'puzzleEdit' | 'puzzleFuse' | 'planWhole' | 'planFor' | 'planView' | 'planExport';
+export type EngineMethod = 'load' | 'pickItem' | 'sample' | 'scale' | 'mirror' | 'suggest' | 'anchor' | 'build' | 'layout' | 'turn' | 'rejoinOpen' | 'rejoinEdit' | 'rejoinMerge' | 'rejoinClose' | 'dispose' | 'cutChoices' | 'finishPlan' | 'saveProject' | 'open' | 'export3mf' | 'planOpen' | 'planSample' | 'puzzleSolve' | 'puzzleEdit' | 'puzzleLook' | 'puzzleUnlook' | 'planPictures' | 'puzzleFuse' | 'planWhole' | 'planFor' | 'planView' | 'planExport';

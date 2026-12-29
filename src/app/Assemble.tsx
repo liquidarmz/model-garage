@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { Canvas } from '@react-three/fiber';
 import { Grid, OrbitControls } from '@react-three/drei';
+import { PictureCard } from './Pictures';
 import { usePlans } from './planStore';
 import { RejoinScene, TINTS } from './RejoinScene';
 import type { RejoinView } from './store';
@@ -20,6 +21,7 @@ export function AssembleView() {
   const palette = usePlans((s) => s.palette);
   const pick = usePlans((s) => s.pickFace);
   const tint = useTint(view);
+  const aim = usePlans((s) => s.aim);
   if (!view) return null;
   return (
     <Canvas shadows camera={{ fov: 40, position: [200, 220, 340] }} style={{ background: 'radial-gradient(circle at 50% 35%, #1f2530 0%, #12151b 70%)' }}>
@@ -28,7 +30,7 @@ export function AssembleView() {
       <directionalLight position={[-400, 200, -300]} intensity={0.6} />
       <group rotation={[-Math.PI / 2, 0, 0]}>
         <Grid rotation={[Math.PI / 2, 0, 0]} args={[600, 600]} cellSize={10} sectionSize={50} cellColor="#2b313c" sectionColor="#3a4353" fadeDistance={1400} infiniteGrid />
-        <RejoinScene view={view} palette={palette} onPick={pick} tint={tint} />
+        <RejoinScene view={view} palette={palette} onPick={pick} tint={tint} aim={aim} />
       </group>
       <OrbitControls makeDefault enableDamping dampingFactor={0.12} />
     </Canvas>
@@ -56,6 +58,8 @@ export function AssemblePanel() {
 
       <button className="primary big wide" disabled={!!busy || on.length < 2 || homeless > 0} onClick={() => void fuse()}>Make it one piece</button>
       {homeless > 0 && <p className="badge warn">{homeless === 1 ? 'One piece that is switched on has' : `${homeless} pieces that are switched on have`} no place yet. Join {homeless === 1 ? 'it' : 'them'} by hand below, or switch {homeless === 1 ? 'it' : 'them'} off.</p>}
+
+      <PictureCard />
 
       <label className="slider">Pull the pieces apart
         <input type="range" min={0} max={1} step={0.01} value={puzzle.spread} onChange={(e) => setPuzzle({ spread: +e.target.value })} />

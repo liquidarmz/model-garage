@@ -1,5 +1,7 @@
 import type { ManifoldToplevel } from 'manifold-3d';
 import { type Ball, findBalls } from './balls';
+import { type PegEnd, findPegs } from './pegs';
+import { type Relief, imprints, relief } from './relief';
 import { TriTree } from './bvh';
 import { type FlatFace, fitFaces, solve } from './flatFaces';
 import { cross, dot, normalize } from './geometry';
@@ -38,12 +40,20 @@ export interface Mate {
   exact?: boolean;
   /** A ball in a socket. */
   ball?: boolean;
+  /** A peg in a hole of just its size: how telling that is, 0 to 1. */
+  keyed?: number;
+  /** How far the smaller piece sits enclosed by the other, 0 to 1. */
+  held?: number;
+  /** How completely the two surfaces lie together where they meet, 0 to 1. */
+  snug?: number;
   /** Holds in every direction, lies where the file says, or has matching outlines. Anything less is a guess. */
   firm?: boolean;
 }
 
 /** Runs pairs elsewhere, several at a time, and reports each one's mates. */
-export type PuzzleCrew = (pieces: PuzzlePiece[], pairs: [number, number][], found: (pair: number, mates: Mate[]) => void) => Promise<void>;
+/** Two pieces to try; with the 1, a slow look for a sculpted end in its imprint. */
+export type PuzzlePair = [number, number, 1?];
+export type PuzzleCrew = (pieces: PuzzlePiece[], pairs: PuzzlePair[], found: (pair: number, mates: Mate[]) => void) => Promise<void>;
 
 export interface PuzzleResult {
   /** Where each piece goes, or null when it belongs nowhere. */
@@ -68,7 +78,7 @@ export function spread(mesh: TriMesh, count: number) {
   const total = areas.reduce((a, b) => a + b, 0);
   if (!count) count = Math.round(Math.max(16000, Math.min(70000, total / 1.6)));
   const each = total / count;
-  const p = new Float32Array(count * 3), n = new Float32Array(count * 3);
+  const p = new Float32Array(count * 3), n = new Float32Array(count * 3), from = new Uint32Array(count);
   let t = 0, run = areas[0];
   for (let i = 0; i < count; i++) {
     const want = (i + 0.5) * each;
@@ -76,13 +86,14 @@ export function spread(mesh: TriMesh, count: number) {
     // Two steady low-discrepancy sequences stand in for random numbers.
     let u = (i * 0.754877666) % 1, v = (i * 0.569840291) % 1;
     if (u + v > 1) { u = 1 - u; v = 1 - v; }
+    from[i] = t;
     const [a, b, c] = [0, 1, 2].map((k) => mesh.indices[t * 3 + k] * 3), q = mesh.positions;
     for (let k = 0; k < 3; k++) {
       p[i * 3 + k] = q[a + k] + u * (q[b + k] - q[a + k]) + v * (q[c + k] - q[a + k]);
       n[i * 3 + k] = normals[t * 3 + k];
     }
   }
-  return { p, n, count, each, tn: normals };
+  return { p, n, count, each, tn: normals, t: from };
 }
 
 interface Points { p: Float32Array; n: Float32Array; count: number; each: number; tn: Float32Array }
@@ -98,6 +109,9 @@ export class PuzzleSolver {
   private pieces: PuzzlePiece[];
   private pts: Samples[];
   private balls: Ball[][];
+  private pegs: PegEnd[][] = [];
+  private corners = false;
+  private reliefs: Record<string, Relief> = {};
   private fine: Points[] = [];
   /** Left and right versions of the same part: they match each other by nature, not because they belong together. */
   private twins(a: number, b: number): boolean {
@@ -123,9 +137,9 @@ export class PuzzleSolver {
   }
 
   /** Pairs worth trying, the ones with the most surface first. */
-  private pairs(): [number, number][] {
+  private pairs(): PuzzlePair[] {
     this.pieces.forEach((_, i) => this.ready(i));
-    const size = (i: number) => this.pts[i].each * this.pts[i].count, biggest = Math.max(...this.pieces.map((_, i) => size(i))), list: [number, number][] = [];
+    const size = (i: number) => this.pts[i].each * this.pts[i].count, biggest = Math.max(...this.pieces.map((_, i) => size(i))), list: PuzzlePair[] = [];
     for (let a = 0; a < this.pieces.length; a++) for (let b = a + 1; b < this.pieces.length; b++) {
       // Loose pins and magnets come in sets; they join the big pieces, never each other.
       if (Math.max(size(a), size(b)) < biggest * 0.1 && this.twins(a, b)) continue;
@@ -134,17 +148,32 @@ export class PuzzleSolver {
     return list.sort((x, y) => size(y[0]) * size(y[1]) - size(x[0]) * size(x[1]));
   }
 
+  /** Second round: pieces whose place nothing has proven yet, against every bigger one. */
+  private doubtful(mates: Mate[]): PuzzlePair[] {
+    const size = (i: number) => this.pts[i].each * this.pts[i].count, list: PuzzlePair[] = [];
+    for (let i = 0; i < this.pieces.length; i++) {
+      const proven = (m: Mate) => (m.a === i || m.b === i) && size(m.a === i ? m.b : m.a) >= size(i) && (m.exact || ((m.ball || m.hint > 0.97) && m.contact > size(i) * 0.15) || (m.keyed ?? 0) > 0.85 || (m.held ?? 0) > 0.9);
+      if (mates.some(proven)) continue;
+      for (let j = 0; j < this.pieces.length; j++) if (j !== i && (size(j) > size(i) || (size(j) === size(i) && j > i)) && !this.twins(i, j)) list.push([Math.min(i, j), Math.max(i, j), 1]);
+    }
+    return list;
+  }
+
   /** Try all pairs ahead of time, shared out over helpers when there are any. */
   async prepare(crew: PuzzleCrew | null): Promise<void> {
     if (this.mates || !crew) return;
-    const list = this.pairs(), found: Mate[][] = [];
-    let done = 0;
-    try {
-      await crew(this.pieces, list, (k, mates) => {
+    const round = async (list: PuzzlePair[], say: string) => {
+      const found: Mate[][] = [];
+      let done = 0;
+      if (list.length) await crew(this.pieces, list, (k, mates) => {
         found[k] = mates;
-        this.progress(`Trying the pieces against each other (${Math.round((++done / list.length) * 100)}%)`);
+        this.progress(`${say} (${Math.round((++done / list.length) * 100)}%)`);
       });
-      this.mates = found.flat();
+      return found.flat();
+    };
+    try {
+      const first = await round(this.pairs(), 'Trying the pieces against each other');
+      this.mates = [...first, ...(await round(this.doubtful(first), 'Looking closer at the hard ones'))];
     } catch {
       // Helpers could not start here: solve() does the work itself.
     }
@@ -153,16 +182,45 @@ export class PuzzleSolver {
   /** Best arrangement, leaving out joints the person turned down and keeping the ones they made. */
   solve(not: Mate[] = [], fixed: Mate[] = []): PuzzleResult {
     if (!this.mates) {
-      const list = this.pairs();
-      this.mates = list.flatMap(([a, b], k) => {
-        this.progress(`Trying the pieces against each other (${Math.round((k / list.length) * 100)}%)`);
-        return this.pair(a, b);
+      const round = (list: PuzzlePair[], say: string) => list.flatMap((pair, k) => {
+        this.progress(`${say} (${Math.round((k / list.length) * 100)}%)`);
+        return this.pair(...pair);
       });
+      const first = round(this.pairs(), 'Trying the pieces against each other');
+      this.mates = [...first, ...round(this.doubtful(first), 'Looking closer at the hard ones')];
     }
     this.progress('Finding the arrangement that fits best');
+    if (!this.corners) { this.corners = true; this.mates.push(...this.around(this.mates)); }
     const gone = (m: Mate) => not.some((o) => o.a === m.a && o.b === m.b && near(o.matrix, m.matrix, this.pts[m.b]));
     const settled = (m: Mate) => fixed.some((o) => o.a === m.a && o.b === m.b);
     return this.assemble([...fixed.map((m) => ({ ...m, exact: true })), ...this.mates.filter((m) => !gone(m) && !settled(m))]);
+  }
+
+  /**
+   * Two telling joints that share a piece also say where the outer two sit. A chain in the groove of a neck shows
+   * how the head is turned on the shirt, which a round neck alone never could.
+   */
+  private around(mates: Mate[]): Mate[] {
+    const telling = mates.filter((m) => m.exact || bonus(m) > 250), found: Mate[] = [];
+    const from = (m: Mate, i: number) => (m.a === i ? m.matrix : invRigid(m.matrix)), other = (m: Mate, i: number) => (m.a === i ? m.b : m.a);
+    for (let i = 0; i < this.pieces.length; i++) {
+      const here = telling.filter((m) => m.a === i || m.b === i).sort((x, y) => worth(y) - worth(x)).slice(0, 14);
+      here.forEach((m, k) => here.slice(k + 1).forEach((o) => {
+        let [one, two] = [m, o];
+        if (other(one, i) > other(two, i)) [one, two] = [two, one];
+        const a = other(one, i), b = other(two, i);
+        if (a === b || this.twins(a, b)) return;
+        const start = mulMat(invRigid(from(one, i)), from(two, i)), look = this.measure(a, b, start, 900, 1.2, 400);
+        if (look.clash > 0.25 || look.contact < LEAST) return;
+        const matrix = this.settle(a, b, this.settle(a, b, start, 1.6)), r = this.measure(a, b, matrix), contact = fit(r) * Math.min(1, 0.5 + r.lock / 0.2);
+        const best = Math.max(0, ...mates.filter((x) => x.a === a && x.b === b).map((x) => worth(x)));
+        if (r.clash > CLASH || contact < LEAST * 2 || contact < best * 0.5 || found.some((f) => f.a === a && f.b === b && near(f.matrix, matrix, this.pts[b]))) return;
+        const mate: Mate = { a, b, matrix, contact, hint: 0, firm: r.lock > 0.07 };
+        this.judge(mate);
+        found.push(mate);
+      }));
+    }
+    return found;
   }
 
   /** Other ways the same two pieces go together, best first. */
@@ -170,8 +228,57 @@ export class PuzzleSolver {
     return (this.mates ?? []).filter((m) => m.a === a && m.b === b);
   }
 
+  /** Every way any two pieces go together, for choosing between them by other means. */
+  everyMate(): Mate[] {
+    return this.mates ?? [];
+  }
+
+  /** Share of a piece that ends up inside the other. */
+  clash(a: number, b: number, m: Mat4): number {
+    this.ready(a);
+    this.ready(b);
+    return this.measure(a, b, m, 1200, TOUCH, 900).clash;
+  }
+
+  /** How convincing a mate is by shape and by what the file says. */
+  worth(m: Mate): number { return worth(m); }
+
   /** Ways to mate two pieces, best first. */
-  pair(a: number, b: number): Mate[] {
+  pair(a: number, b: number, imprint?: 1): Mate[] {
+    const list = imprint ? this.reliefMates(a, b) : this.shapeMates(a, b);
+    for (const m of list) if (!m.exact) this.judge(m);
+    return list;
+  }
+
+  /** What sets a true joint apart from two shapes that happen to touch. */
+  judge(m: Mate): void {
+    const { a, b } = m, small = Math.min(...[a, b].map((i) => this.pts[i].each * this.pts[i].count)), { lock } = this.measure(a, b, m.matrix);
+    // Surfaces made for each other lie together all over; chance ones mostly pass each other by a millimeter or so.
+    const snug = (this.snug(a, b, m.matrix) + this.snug(b, a, invRigid(m.matrix))) / 2;
+    m.snug = Math.max(0, Math.min(1, (snug - 0.4) / 0.25));
+    m.keyed = Math.max((m.keyed ?? 0) * m.snug, m.snug ** 2 * Math.min(1, m.contact / 250) * Math.min(1, lock / 0.08));
+    // An eye in its socket has half its surface in there: that is telling too, however small it is.
+    m.held = Math.min(1, Math.max(0, (m.contact / small - 0.2) / 0.3)) * Math.min(1, lock / 0.12) * (0.5 + 0.5 * m.snug);
+  }
+
+  /** Of the surface that faces the other piece up close, the share that really touches it. */
+  private snug(a: number, b: number, m: Mat4): number {
+    const A = this.pts[a], B = this.pts[b];
+    let on = 0, all = 0;
+    for (let i = 0; i < B.count; i += 2) {
+      const o = i * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
+      if ([0, 1, 2].some((k) => q[k] < A.min[k] - 2 || q[k] > A.max[k] + 2)) continue;
+      const h = A.zones.at(q[0], q[1], q[2]) === 2 ? null : A.tree.closest(q[0], q[1], q[2], 2);
+      if (!h) continue;
+      const n = mapDir(m, [B.n[o], B.n[o + 1], B.n[o + 2]]), t = h.tri * 3;
+      if (n[0] * A.tn[t] + n[1] * A.tn[t + 1] + n[2] * A.tn[t + 2] > -0.5) continue;
+      all++;
+      if (h.dist < 0.35) on++;
+    }
+    return on / Math.max(20, all);
+  }
+
+  private shapeMates(a: number, b: number): Mate[] {
     this.ready(a, true);
     this.ready(b, true);
     const A = this.pieces[a], B = this.pieces[b], tries: Mat4[] = [];
@@ -188,7 +295,7 @@ export class PuzzleSolver {
     // Turns the file suggests: how the maker assembled the pieces, or how they were designed.
     const turns = [A.hints?.assembly && B.hints?.assembly && mulMat(invRigid(A.hints.assembly), B.hints.assembly), A.hints?.design && B.hints?.design ? mulMat(invRigid(A.hints.design), B.hints.design) : IDENTITY].filter((m) => !!m) as Mat4[];
     const told = !!(A.hints?.design && B.hints?.design) || !!(A.hints?.assembly && B.hints?.assembly);
-    const free = this.ballMates(a, b, turns);
+    const free = [...this.ballMates(a, b, turns), ...this.pegMates(a, b, turns)];
     const pairs: { fa: FlatFace; fb: FlatFace; ratio: number; size: number }[] = [];
     for (const fa of A.faces.slice(0, 24)) for (const fb of B.faces.slice(0, 24)) {
       const size = Math.min(fa.area, fb.area), ratio = size / Math.max(fa.area, fb.area);
@@ -250,7 +357,7 @@ export class PuzzleSolver {
     const close = good.sort((x, y) => worth(y) - worth(x)).slice(0, 10);
     for (const g of close) if (!this.refine(g)) good.splice(good.indexOf(g), 1);
     // A peg that almost fits is often in the right hole at the wrong turn.
-    const pegs = close.filter((g) => !g.ball && this.measure(a, b, g.matrix).lock > 0.07).sort((x, y) => worth(y) - worth(x)), spots: Vec3[] = [];
+    const pegs = close.filter((g) => !g.ball && !g.keyed && this.measure(a, b, g.matrix).lock > 0.07).sort((x, y) => worth(y) - worth(x)), spots: Vec3[] = [];
     if (pegs.length && Math.min(...pegs.map((g) => this.measure(a, b, g.matrix).clash)) > 0.01) for (const peg of pegs) {
       const p = this.grip(a, b, peg.matrix);
       if (spots.length > 1 || spots.some((o) => Math.hypot(...o.map((v, k) => v - p[k])) < 10)) continue;
@@ -267,7 +374,7 @@ export class PuzzleSolver {
     const kept: Mate[] = [], mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3;
     for (const m of good.filter((g) => this.measure(a, b, g.matrix).clash <= Math.max(0.05, allowed(g.hint))).sort((x, y) => worth(y) - worth(x))) {
       const c = mapPoint(m.matrix, mid);
-      if (kept.length < 10 && kept.filter((o) => Math.hypot(...mapPoint(o.matrix, mid).map((v, k) => v - c[k])) < 3).length < 4) kept.push(m);
+      if (kept.length < 10 && kept.filter((o) => Math.hypot(...mapPoint(o.matrix, mid).map((v, k) => v - c[k])) < 3).length < (m.keyed ? 6 : 4)) kept.push(m);
     }
     return kept;
   }
@@ -347,6 +454,103 @@ export class PuzzleSolver {
       if (turns.map(add).some((ok) => ok)) continue;
       const up = turns[turns.length - 1];
       for (let k = 1; k < 24; k++) add(mulMat(turnAbout([0, 0, 1], (k * Math.PI) / 12, [0, 0, 0]), up));
+    }
+    return good;
+  }
+
+  /** A peg whose end is as big as the floor of a hole belongs in it. The turn is up to the shapes around it. */
+  private pegMates(a: number, b: number, turns: Mat4[]): Mate[] {
+    // The bigger ones only: small bumps and dents find a partner everywhere. A tiny piece, say a pupil, only has small ones.
+    const least = Math.max(5, Math.min(25, Math.min(...[a, b].map((i) => this.pts[i].each * this.pts[i].count)) / 20));
+    const ends = (i: number) => ['peg', 'hole'].flatMap((kind) => (this.pegs[i] ??= findPegs(this.pieces[i].mesh, 5)).filter((p) => p.kind === kind && p.area >= least).slice(0, least < 25 ? 16 : 8));
+    const good: Mate[] = [];
+    for (const x of ends(a)) for (const y of ends(b)) {
+      if (x.kind === y.kind) continue;
+      const off = Math.abs(Math.log(x.area / y.area));
+      if (off > 0.12) continue;
+      const keyed = Math.min(1, x.area / 100) * (1 - off / 0.2), base = aim(y.normal, x.normal.map((v) => -v) as Vec3);
+      const found: { matrix: Mat4; value: number }[] = [];
+      for (let k = 0; k < 36; k++) {
+        const turn = mulMat(turnAbout(x.normal, (k * Math.PI) / 18, [0, 0, 0]), base), q = mapPoint(turn, y.center);
+        const at = mulMat(moveBy(x.center.map((v, i) => v - q[i]) as Vec3), turn);
+        if (this.measure(a, b, at, 220, 1.2, 220).clash > 0.2) continue;
+        const r = this.measure(a, b, at, 1800, 1.2, 900);
+        if (r.clash < 0.12) found.push({ matrix: at, value: (r.contact + 30) * Math.max(0.1, 1 - 8 * r.clash) * trust(this.hint(at, turns)) });
+      }
+      const local: Mate[] = [];
+      for (const f of found.sort((p, q) => q.value - p.value).slice(0, 10)) {
+        if (local.length >= 5) break;
+        for (const next of [() => this.settle(a, b, f.matrix), () => this.settle(a, b, f.matrix, 0.4), () => f.matrix]) {
+          const matrix = next(), m = this.measure(a, b, matrix), hint = this.hint(matrix, turns), end = mapPoint(matrix, y.center);
+          if (m.clash > Math.max(0.05, allowed(hint)) || Math.hypot(...end.map((v, i) => v - x.center[i])) > 2.5) continue;
+          if (!local.some((o) => angle(o.matrix, matrix) < 0.12)) local.push({ a, b, matrix, contact: fit(m, true), hint, keyed, firm: true });
+          break;
+        }
+      }
+      good.push(...local);
+    }
+    // Tiny ends match in many places; only the best of those are worth carrying along.
+    return least < 25 ? good.sort((x, y) => y.contact - x.contact).slice(0, 10) : good;
+  }
+
+  /** Joints without pegs or flat faces: a sculpted end that only fits its own imprint. Slow, so only for pieces nothing else placed. */
+  private reliefMates(a: number, b: number): Mate[] {
+    this.ready(a);
+    this.ready(b);
+    const small = Math.min(...[a, b].map((i) => this.pts[i].each * this.pts[i].count)), sizes = [5, 3.4, 2.3, 1.6];
+    const from = Math.max(0, sizes.findIndex((r) => Math.sqrt(small) / 10 > r * 0.85));
+    const first = Math.sqrt(small) / 10 > 1.36 ? from : 3;
+    // Broad relief first, then finer detail such as the imprint of fingers.
+    const good: Mate[] = [];
+    for (const reach of [...new Set([sizes[first], 1.6])]) for (const m of this.reliefAt(a, b, reach)) if (!good.some((g) => near(g.matrix, m.matrix, this.pts[b]))) good.push(m);
+    good.sort((p, q) => q.contact - p.contact);
+    if (!good.length) return good;
+    // The best few get a finer look, so a true fit is not marked down for sitting a hair off.
+    for (const g of good.slice(0, 3)) if (!this.refine(g)) good.splice(good.indexOf(g), 1);
+    good.sort((p, q) => q.contact - p.contact);
+    if (!good.length) return good;
+    // The right imprint stands out from the next best spot; a round pin counts once, whatever its turn.
+    const mid = this.pts[b].min.map((v, k) => (v + this.pts[b].max[k]) / 2) as Vec3, spot = mapPoint(good[0].matrix, mid), wide = Math.max(1.6, Math.min(5, Math.sqrt(small) / 10));
+    const same = (m: Mate) => Math.hypot(...mapPoint(m.matrix, mid).map((v, k) => v - spot[k])) < wide;
+    const top = good[0].contact, next = Math.max(top * 0.4, good.find((g) => !same(g))?.contact ?? 0);
+    for (const g of good) if (same(g) && g.contact > top * 0.7) g.keyed = Math.max(0, Math.min(1, (g.contact / next - 1.15) / 0.6)) * Math.min(1, top / 200);
+    // A few turns for each spot, so the likely ones cannot crowd out the rest.
+    const spots: Vec3[] = [], many: number[] = [];
+    return good.filter((m) => {
+      const at = mapPoint(m.matrix, mid);
+      let k = spots.findIndex((o) => Math.hypot(...o.map((v, x) => v - at[x])) < wide);
+      if (k < 0) k = spots.push(at) - 1;
+      many[k] = (many[k] ?? 0) + 1;
+      return many[k] <= 3;
+    }).slice(0, 8);
+  }
+
+  private reliefAt(a: number, b: number, reach: number): Mate[] {
+    const size = (i: number) => this.pts[i].each * this.pts[i].count, flip = size(a) < size(b);
+    const read = (i: number, spots: number) => (this.reliefs[`${i}:${reach}:${spots}`] ??= (() => { const s = spread(this.pieces[i].mesh, Math.round(Math.max(600, Math.min(200000, (size(i) / (Math.PI * reach * reach)) * 130)))); return relief(s.p, s.n, s.count, reach, Math.min(spots, Math.ceil(size(i) / (reach * 0.35) ** 2))); })());
+    const [x, y] = flip ? [b, a] : [a, b];
+    const quick = (m: Mat4) => {
+      const first = this.measure(x, y, m, 220, 1.2, 160);
+      if (first.clash > 0.15 || !first.contact) return 0;
+      const r = this.measure(x, y, m, 900, 1.2, 400);
+      return r.clash > 0.12 ? 0 : r.contact * Math.max(0.1, 1 - 6 * r.clash) * (0.2 + Math.min(0.2, r.lock));
+    };
+    const good: Mate[] = [], from = imprints(read(x, 20000), read(y, 4000), reach, quick);
+    const tried: Mat4[] = [], mid = this.pts[y].min.map((v, k) => (v + this.pts[y].max[k]) / 2) as Vec3, value = (at: Mat4) => { const m = this.measure(x, y, at, 1400, TOUCH, 700); return m.contact * Math.max(0.1, 1 - 8 * m.clash); };
+    let best = 0;
+    for (const f of from) {
+      if (tried.length >= 16 || f.value < from[0].value * 0.3) break;
+      // Starts this close together settle into the same place.
+      if (tried.some((o) => near(o, f.matrix, this.pts[y], reach * 0.4))) continue;
+      const at = mapPoint(f.matrix, mid);
+      if (tried.filter((o) => Math.hypot(...mapPoint(o, mid).map((v, k) => v - at[k])) < reach * 2).length > 3) continue;
+      tried.push(f.matrix);
+      const rough = this.settle(x, y, f.matrix, 1.6, this.pts[y], true);
+      if (value(rough) < best * 0.4) continue;
+      const matrix = this.settle(x, y, rough), m = this.measure(x, y, matrix);
+      best = Math.max(best, value(matrix));
+      if (m.clash > 0.05 || m.contact < LEAST || good.some((g) => near(flip ? invRigid(g.matrix) : g.matrix, matrix, this.pts[y]))) continue;
+      good.push({ a, b, matrix: flip ? invRigid(matrix) : matrix, contact: fit(m) * Math.min(1, 0.5 + m.lock / 0.2), hint: 0, firm: m.lock > 0.07 });
     }
     return good;
   }
@@ -431,18 +635,23 @@ export class PuzzleSolver {
   }
 
   /** Nudge B so its surface rests against A's: pegs center in their sockets, faces meet. */
-  private settle(a: number, b: number, start: Mat4, near = 0.8, B: Points = this.pts[b]): Mat4 {
+  private settle(a: number, b: number, start: Mat4, near = 0.8, B: Points = this.pts[b], rough = false): Mat4 {
     const A = this.pts[a], { min, max } = this.pts[b], size = Math.max(...max.map((v, k) => v - min[k])) / 2;
     let m = start;
-    for (let pass = 0; pass < 10; pass++) {
+    // Only the spots near the other piece matter, and those hardly change from one step to the next.
+    let close: number[] = [];
+    for (let pass = 0; pass < (rough ? 5 : 10); pass++) {
       const reach = pass < 4 ? near * 2 : near;
       const M = Array.from({ length: 6 }, () => new Array(7).fill(0)), c = mapPoint(m, min.map((v, k) => (v + max[k]) / 2) as Vec3);
       let used = 0;
-      for (let s = 0; s < B.count; s += B.count > 9000 ? (pass < 4 ? 11 : 5) : pass < 4 ? 5 : 2) {
-        const o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
+      const step = B.count > 9000 ? (pass < 4 ? 11 : 5) : pass < 4 ? (rough ? 14 : 5) : rough ? 14 : 2, all = pass % 4 === 0, list = close;
+      if (all) close = [];
+      for (let k = 0; k < (all ? B.count : list.length); k += all ? step : 1) {
+        const s = all ? k : list[k], o = s * 3, q = mapPoint(m, [B.p[o], B.p[o + 1], B.p[o + 2]]);
         if ([0, 1, 2].some((k) => q[k] < A.min[k] - reach || q[k] > A.max[k] + reach)) continue;
-        const h = A.zones.at(q[0], q[1], q[2]) ? null : A.tree.closest(q[0], q[1], q[2], reach);
+        const inside = A.zones.at(q[0], q[1], q[2]), h = inside ? null : A.tree.closest(q[0], q[1], q[2], all ? reach * 1.6 : reach);
         if (!h) continue;
+        if (all) { close.push(s); if (Math.hypot(h.point[0] - q[0], h.point[1] - q[1], h.point[2] - q[2]) > reach) continue; }
         const n: Vec3 = [A.tn[h.tri * 3], A.tn[h.tri * 3 + 1], A.tn[h.tri * 3 + 2]];
         if (dot(mapDir(m, [B.n[o], B.n[o + 1], B.n[o + 2]]), n) > -0.9) continue;
         const arm = cross([(q[0] - c[0]) / size, (q[1] - c[1]) / size, (q[2] - c[2]) / size], n), row = [...n, ...arm];
@@ -459,6 +668,59 @@ export class PuzzleSolver {
       if (Math.hypot(x[0], x[1], x[2]) < 0.005 && by * size < 0.005) break;
     }
     return m;
+  }
+
+  /** A small piece may have taken a spot early on that another one needs: let them trade places when the whole gains by it. */
+  private improve(places: (Mat4 | null)[], used: Mate[], mates: Mate[], twins: boolean[][]): { places: (Mat4 | null)[]; used: Mate[] } {
+    const n = places.length, area = (i: number) => this.pts[i].each * this.pts[i].count, whole = this.pieces.reduce((v, _, i) => v + area(i), 0);
+    const between = (at: (Mat4 | null)[], a: number, b: number) => this.measure(a, b, mulMat(invRigid(at[a]!), at[b]!), 2400, TOUCH, 900);
+    const total = (at: (Mat4 | null)[], links: Mate[]) => {
+      let sum = 0;
+      for (const m of links) sum += (mated(m) * (twins[m.a][m.b] ? 0.15 : 1) + bonus(m)) * trust(m.hint) * (m.exact ? 3 : 1);
+      for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) if (at[a] && at[b] && !links.some((m) => m.a === a && m.b === b)) { const r = between(at, a, b); if (r.contact > LEAST * 0.5) sum += fit(r) * (twins[a][b] ? 0.15 : 1); }
+      return sum;
+    };
+    /** What hangs on `f` when its link towards `from` is cut. */
+    const branch = (links: Mate[], f: number, from: number) => {
+      const came = new Map<number, Mate | null>([[from, null]]), queue = [from];
+      for (const i of queue) for (const m of links) { const to = m.a === i ? m.b : m.b === i ? m.a : -1; if (to >= 0 && !came.has(to)) { came.set(to, m); queue.push(to); } }
+      const cut = came.get(f), side = [f];
+      if (!cut) return null;
+      for (const i of side) for (const m of links) { const to = m.a === i ? m.b : m.b === i ? m.a : -1; if (m !== cut && to >= 0 && !side.includes(to)) side.push(to); }
+      return { cut, side };
+    };
+    const move = (at: (Mat4 | null)[], links: Mate[], m: Mate, f: number) => {
+      const from = f === m.a ? m.b : m.a, b = at[f] && at[from] ? branch(links, f, from) : null;
+      if (!b || b.side.reduce((v, i) => v + area(i), 0) > whole * 0.1 || b.cut.exact) return null;
+      const by = mulMat(mulMat(at[from]!, f === m.b ? m.matrix : invRigid(m.matrix)), invRigid(at[f]!)), next = at.slice();
+      for (const i of b.side) next[i] = mulMat(by, at[i]!);
+      const hit = next.flatMap((p, k) => (p && !b.side.includes(k) && b.side.some((i) => between(next, Math.min(i, k), Math.max(i, k)).clash > CLASH) ? [k] : []));
+      return { places: next, used: [...links.filter((x) => x !== b.cut), m], cut: b.cut, hit };
+    };
+    const order = [...mates].sort((x, y) => worth(y) - worth(x));
+    let now = { places, used }, score = total(places, used);
+    for (let round = 0; round < 6; round++) {
+      let found = false;
+      for (const m of order) {
+        if (found) break;
+        if (now.used.includes(m)) continue;
+        for (const f of [m.a, m.b]) {
+          const one = move(now.places, now.used, m, f);
+          if (!one || one.hit.length > 1 || worth(m) < worth(one.cut)) continue;
+          let best: { places: (Mat4 | null)[]; used: Mate[] } | null = one.hit.length ? null : one, most = best ? total(one.places, one.used) : 0;
+          const x = one.hit[0];
+          if (x !== undefined) for (const o of order.filter((o) => o.a === x || o.b === x).slice(0, 24)) {
+            const two = move(one.places, one.used, o, x);
+            if (!two || two.hit.length) continue;
+            const v = total(two.places, two.used);
+            if (v > most) { best = two; most = v; }
+          }
+          if (best && most > score + 5) { now = { places: best.places, used: best.used }; score = most; found = true; break; }
+        }
+      }
+      if (!found) break;
+    }
+    return now;
   }
 
   /** Beam search for the arrangement with the most mated surface. */
@@ -495,12 +757,12 @@ export class PuzzleSolver {
               const r = this.measure(a, b, against(i), 2400, TOUCH, 900);
               // The pair's own fit was already judged when it was found.
               if (i !== old && r.clash > CLASH) ok = false;
-              if (i === old || r.contact > LEAST * 0.5) gain += (i === old ? m.contact : fit(r)) * (twins[a][b] ? 0.15 : 1);
+              if (i === old || r.contact > LEAST * 0.5) gain += (i === old ? mated(m) : fit(r)) * (twins[a][b] ? 0.15 : 1);
             }
             if (!ok) continue;
             const places = s.places.slice();
             places[fresh] = place;
-            const state = { places, used: [...s.used, m], score: s.score + (gain + (m.ball ? 400 : 0)) * trust(m.hint) * (m.exact ? 3 : 1), count: s.count + 1 };
+            const state = { places, used: [...s.used, m], score: s.score + (gain + bonus(m)) * trust(m.hint) * (m.exact ? 3 : 1), count: s.count + 1 };
             const key = places.map((p) => (p ? p.slice(12, 15).map((x) => x.toFixed(0)).join() + p[0].toFixed(1) + p[5].toFixed(1) : '-')).join('|');
             const twin = next.get(key);
             if (!twin || twin.score < state.score) next.set(key, state);
@@ -510,6 +772,7 @@ export class PuzzleSolver {
       }
       if (best.count === n) break;
     }
+    best = { ...best, ...this.improve(best.places, best.used, mates, twins) };
     return {
       places: best.places,
       mates: best.used.map((m) => ({ ...m, sure: m.exact || m.hint > 0.97 || (!!m.firm && !mates.some((o) => o !== m && o.a === m.a && o.b === m.b && worth(o) > worth(m) * 0.93)) })),
@@ -526,8 +789,11 @@ function held([a, b, c, d, e, f]: number[]): number {
   return Math.max(0, t + 2 * p * Math.cos(Math.acos(Math.max(-1, Math.min(1, det / 2))) / 3 + (2 * Math.PI) / 3));
 }
 
-/** A ball that fits its socket is no coincidence, however small. */
-const worth = (m: Mate) => (m.contact + (m.ball ? 400 : 0)) * trust(m.hint);
+/** A ball or a peg that fits its socket is no coincidence, however small. */
+const bonus = (m: Mate) => (m.ball ? Math.min(400, m.contact * 5) : (m.keyed ?? 0) ** 2 * 600 + (m.held ?? 0) * 2 * m.contact);
+/** Mated surface, counted for less when it is mostly near misses. */
+const mated = (m: Mate) => m.contact * (m.exact || m.ball || m.snug === undefined ? 1 : 0.5 + 0.5 * m.snug);
+const worth = (m: Mate) => (mated(m) + bonus(m)) * trust(m.hint);
 
 /** Makers turn pieces for printing, but a joint that lines up exactly the way the file has it is no accident. */
 const trust = (hint: number) => 1 + 0.15 * hint + (hint > 0.97 ? 0.5 : 0);
@@ -556,10 +822,10 @@ function aim(from: Vec3, to: Vec3): Mat4 {
 }
 
 /** Same placement to within half a millimeter anywhere on the piece. */
-function near(m: Mat4, o: Mat4, s: Samples): boolean {
+function near(m: Mat4, o: Mat4, s: Samples, far = 0.5): boolean {
   return [s.min, s.max, [s.min[0], s.max[1], s.min[2]] as Vec3].every((p) => {
     const q = mapPoint(m, p), r = mapPoint(o, p);
-    return Math.hypot(q[0] - r[0], q[1] - r[1], q[2] - r[2]) < 0.5;
+    return Math.hypot(q[0] - r[0], q[1] - r[1], q[2] - r[2]) < far;
   });
 }
 

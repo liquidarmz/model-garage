@@ -5,6 +5,9 @@ import { type FlatFace, type Fit, FaceFinder, combineFaces, fitFaces } from './f
 import type { ModelItem } from './loaders';
 import { fillPockets } from './pockets';
 import { IDENTITY, type Mat4, invRigid, mapPoint, moveBy, mulMat, turnAbout } from './mat';
+import { CLEAR, followPictures } from './guide';
+import type { RGBImage } from './imagePaint';
+import { type Camera, type Crop, PictureJudge, dotted, readPicture } from './picture';
 import { type Mate, type PlaceHints, type PuzzleCrew, PuzzleSolver } from './puzzle';
 import { type TriMesh, type Vec3, computeBounds, pickTriangles, shellTriangles, splitShells, transformMesh, triAdjacency, triangleNormalsAndAreas } from './mesh';
 import { FILLER, type FlatSeam, fillContact, fillFlatSeam, findContact, flatSeam, plugSlot, sharedRegion } from './seam';
@@ -103,6 +106,8 @@ export interface RejoinState {
   pieces: PieceInfo[];
   joints: JointInfo[];
   palette: string[] | null;
+  /** A picture moved pieces, and they can still be put back. */
+  guided: boolean;
 }
 
 export type RejoinEdit =
@@ -114,6 +119,25 @@ export type RejoinEdit =
   /** Join two pieces by the flat faces under two clicked points (each in its piece's own coordinates). */
   | { kind: 'mate'; a: number; pa: Vec3; b: number; pb: Vec3 }
   | { kind: 'restart' };
+
+/** A picture of the finished model, and where in it to look. */
+export interface Reference { image: RGBImage; crop?: Crop }
+
+/** What comparing with a picture showed. */
+export interface PictureReport {
+  /** Whether the model could be recognized in the picture at all. */
+  clear: boolean;
+  /** How well it agrees, 0 to 1. */
+  score: number;
+  /** Where in the picture the model was found. */
+  box: Crop;
+  /** Where the picture was taken from, in the space the pieces are placed in. */
+  camera: Camera;
+  /** Pieces that went somewhere else because of the picture. */
+  moved: number[];
+  /** Joints the picture decided between equals. */
+  settled: number;
+}
 
 export interface MergeReport {
   bodies: number;
@@ -151,6 +175,7 @@ export class RejoinSession {
   moved = false;
   /** Helpers that try pieces against each other side by side. */
   crew: PuzzleCrew | null = null;
+  private before: { matrices: Mat4[]; include: boolean[]; matches: Match[] } | null = null;
   progress: (label: string) => void = () => {};
 
   constructor(wasm: ManifoldToplevel) {
@@ -237,6 +262,7 @@ export class RejoinSession {
     const main = this.mainCluster();
     return {
       palette: this.palette,
+      guided: !!this.before,
       pieces: this.pieces.map((p, i) => ({
         name: p.name, notes: p.notes, include: p.include, slot: p.slot ?? null, matrix: p.matrix, volume: p.volume,
         painted: new Set(p.mesh.colors).size > 1, connected: main.has(i),
@@ -251,6 +277,8 @@ export class RejoinSession {
   }
 
   edit(e: RejoinEdit): RejoinState {
+    // From here on, putting things back would undo the person's own changes too.
+    if (e.kind !== 'include' && e.kind !== 'slot') this.before = null;
     if (e.kind === 'include') this.pieces[e.piece].include = e.on;
     else if (e.kind === 'slot') this.pieces[e.piece].slot = e.slot ?? undefined;
     else if (e.kind === 'restart') { this.rejected.clear(); this.refused = []; this.matches = []; this.solveAll(); }
@@ -279,6 +307,70 @@ export class RejoinSession {
         for (const i of swing) this.pieces[i].matrix = mulMat(move, this.pieces[i].matrix);
         this.findJoints();
       }
+    }
+    return this.state();
+  }
+
+  /** Compare with pictures of the finished model: move pieces that clearly sit differently in them. */
+  follow(pictures: Reference[]): { state: RejoinState; reports: PictureReport[] } {
+    this.progress('Comparing with your picture');
+    const main = this.mainCluster(), n = this.pieces.length;
+    const places = this.pieces.map((p, i) => (main.has(i) ? p.matrix : null));
+    const between = (a: number, b: number) => mulMat(invRigid(this.pieces[a].matrix), this.pieces[b].matrix);
+    // The joints holding it together now, without the ones that only happen to touch as well.
+    const root = Array.from({ length: n }, (_, i) => i), find = (i: number): number => (root[i] === i ? i : (root[i] = find(root[i])));
+    type Link = Mate & { sure: boolean; match?: Match };
+    const used: Link[] = [], all: Link[] = [];
+    for (const m of this.matches) if (main.has(m.a) && main.has(m.b) && find(m.a) !== find(m.b)) {
+      root[find(m.a)] = find(m.b);
+      const list = m.fits.map((f, k): Link => ({ a: m.a, b: m.b, matrix: k === m.pick ? between(m.a, m.b) : f.matrix, contact: f.score * 1000, hint: 0, exact: m.hand, sure: m.sure, match: m }));
+      used.push(list[m.pick]);
+      all.push(...list);
+    }
+    for (const j of [...this.joints].sort((x, y) => y.area - x.area)) if (main.has(j.a) && main.has(j.b) && find(j.a) !== find(j.b)) {
+      root[find(j.a)] = find(j.b);
+      used.push({ a: j.a, b: j.b, matrix: between(j.a, j.b), contact: 1, hint: 1, exact: true, sure: true });
+    }
+    const solver = this.solve();
+    for (const m of solver.everyMate()) {
+      const twin = used.find((u) => u.a === m.a && u.b === m.b && sameSpot(u.matrix, m.matrix));
+      if (twin) Object.assign(twin, { contact: m.contact, hint: m.hint, ball: m.ball, keyed: m.keyed, held: m.held, snug: m.snug, exact: twin.exact || m.exact });
+      else if (!all.some((u) => u.a === m.a && u.b === m.b && !used.includes(u) && sameSpot(u.matrix, m.matrix) && Object.assign(u, { contact: m.contact, hint: m.hint, ball: m.ball, keyed: m.keyed, held: m.held, snug: m.snug }))) all.push({ ...m, sure: false });
+    }
+    const allowed = all.filter((m) => !this.refused.some((r) => r.a === m.a && r.b === m.b && sameSpot(r.matrix, m.matrix)));
+    const slots = this.pieces.map((p) => p.slot);
+    const dots = dotted(this.pieces.map((p, i) => (slots[i] === undefined ? p.mesh : { ...p.mesh, colors: new Uint8Array(p.mesh.indices.length / 3).fill(slots[i]!) })));
+    const looks = pictures.map((p) => readPicture(p.image, p.crop)), judges = looks.map((l) => new PictureJudge(l, dots, this.palette ?? []));
+    const r = followPictures(judges, this.pieces.map((p) => p.volume), places, used, allowed, { clash: (a, b, m) => solver.clash(a, b, m), worth: (m) => solver.worth(m) }, this.progress);
+    if (r.moved.length || r.settled.length) {
+      if (r.moved.length) this.before ??= { matrices: this.pieces.map((p) => p.matrix), include: this.pieces.map((p) => p.include), matches: this.matches.map((m) => ({ ...m })) };
+      r.places.forEach((m, i) => { if (m) { this.pieces[i].matrix = m; if (r.moved.includes(i)) this.pieces[i].include = true; } });
+      this.matches = (r.mates as Link[]).flatMap((m): Match[] => {
+        if (m.match || !m.exact) {
+          const old = m.match, sure = m.sure || r.settled.includes(m) || !used.includes(m);
+          if (old) { old.pick = Math.max(0, old.fits.findIndex((f) => sameSpot(f.matrix, m.matrix))); old.sure = sure; return [old]; }
+          const others = solver.options(m.a, m.b).filter((o) => !sameSpot(o.matrix, m.matrix));
+          return [{ a: m.a, b: m.b, fits: [m, ...others].map((o) => ({ matrix: o.matrix, score: 1, overlap: 1, lost: 0 })), pick: 0, sure, hand: false }];
+        }
+        return [];
+      });
+      if (r.moved.length) this.moved = true;
+      this.findJoints();
+    }
+    return {
+      state: this.state(),
+      reports: r.views.map((v, k) => ({ clear: v.score >= CLEAR, score: v.score, box: looks[k].box, camera: v.camera, moved: r.moved, settled: r.settled.length })),
+    };
+  }
+
+  /** Put the pieces back the way they were before any picture moved them. */
+  unfollow(): RejoinState {
+    const { before } = this;
+    if (before) {
+      this.pieces.forEach((p, i) => { p.matrix = before.matrices[i]; p.include = before.include[i]; });
+      this.matches = before.matches;
+      this.before = null;
+      this.findJoints();
     }
     return this.state();
   }
@@ -995,3 +1087,5 @@ export function bestBottom(mesh: TriMesh): Vec3 | null {
   return pick && (now > 5e5 || best < now - 0.1 * Math.abs(now)) ? pick : null;
 }
 
+/** Two placements that look the same to the eye. */
+const sameSpot = (m: Mat4, o: Mat4) => m.every((v, k) => Math.abs(v - o[k]) < (k > 11 ? 0.6 : 0.03));

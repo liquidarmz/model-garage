@@ -213,3 +213,20 @@ input.chip::-moz-color-swatch { border: 0; }
 .other-ways { display: flex; flex-direction: column; }
 .other-ways summary { cursor: pointer; color: var(--accent-2); font-size: 13px; padding: 4px 0; }
 .other-ways > *:not(summary) { margin-top: 8px; }
+
+/* Pictures of the finished model */
+.thumbs { list-style: none; margin: 8px 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.thumbs li { position: relative; }
+.thumb { width: 62px; height: 62px; padding: 0; border: 2px solid var(--line); border-radius: 9px; background: #14181f; overflow: hidden; display: block; }
+.thumb.on { border-color: var(--accent); }
+.thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb-x { position: absolute; top: -6px; right: -6px; width: 22px; height: 22px; padding: 0; border-radius: 50%; border: 1px solid var(--line); background: var(--panel); font-size: 14px; line-height: 1; }
+.pictures .linkish { display: block; margin: 4px 0 10px; }
+.picture-inset { position: absolute; left: 14px; bottom: 14px; margin: 0; max-width: min(260px, 44%); background: rgba(14, 17, 22, 0.88); border: 1px solid var(--line); border-radius: 12px; padding: 8px; }
+.picture-inset.closed { padding: 8px 12px; }
+.picture-frame { position: relative; cursor: crosshair; touch-action: none; user-select: none; }
+.picture-frame img { display: block; max-width: 100%; max-height: 38vh; border-radius: 7px; pointer-events: none; }
+.picture-frame i { position: absolute; border: 2px solid var(--accent); border-radius: 4px; pointer-events: none; box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5); }
+.picture-inset figcaption { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+.waiting-picture { display: flex; align-items: center; gap: 14px; color: var(--text); font-size: 14px; line-height: 1.45; }
+.waiting-picture img { width: 84px; height: 84px; object-fit: cover; border-radius: 10px; border: 1px solid var(--line); flex: none; }

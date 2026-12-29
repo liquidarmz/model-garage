@@ -550,3 +550,22 @@ export function mergeMeshes(parts: TriMesh[]): TriMesh {
   }
   return weld(pos, idx, 1e-5);
 }
+
+/** A picture that came inside a file. */
+export interface PackedPicture { name: string; type: string; bytes: Uint8Array }
+
+/** Pictures the maker packed into a Bambu project, usually photos of the finished model. */
+export async function packedPictures(data: ArrayBuffer, most = 8): Promise<PackedPicture[]> {
+  if (new DataView(data).getUint16(0) !== 0x504b) return [];
+  const zip = await JSZip.loadAsync(data), out: PackedPicture[] = [];
+  const found = Object.keys(zip.files).filter((f) => /^Auxiliaries\/(Model|Profile) Pictures\/[^/]+\.(webp|png|jpe?g)$/i.test(f) && !/\/\._/.test(f));
+  // Pictures of the model first; the ones of a print profile often show plates.
+  found.sort((a, b) => +/Profile/.test(a) - +/Profile/.test(b));
+  for (const f of found) {
+    if (out.length >= most) break;
+    const bytes = await zip.files[f].async('uint8array');
+    if (bytes.length > 12e6 || out.some((o) => o.bytes.length === bytes.length)) continue;
+    out.push({ name: f.split('/').pop()!, type: /png$/i.test(f) ? 'image/png' : /webp$/i.test(f) ? 'image/webp' : 'image/jpeg', bytes });
+  }
+  return out;
+}

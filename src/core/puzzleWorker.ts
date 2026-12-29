@@ -1,12 +1,12 @@
 /// <reference lib="webworker" />
 import wasmUrl from 'manifold-3d/manifold.wasm?url';
 import { getKernel, setWasmLocator } from './geometry';
-import { type PuzzlePiece, PuzzleSolver } from './puzzle';
+import { type PuzzlePair, type PuzzlePiece, PuzzleSolver } from './puzzle';
 
 setWasmLocator(() => wasmUrl);
 let solver: Promise<PuzzleSolver> | null = null;
 
-self.onmessage = async (e: MessageEvent<{ pieces: PuzzlePiece[] } | { pair: [number, number]; at: number }>) => {
+self.onmessage = async (e: MessageEvent<{ pieces: PuzzlePiece[] } | { pair: PuzzlePair; at: number }>) => {
   try {
     if ('pieces' in e.data) {
       const { pieces } = e.data;

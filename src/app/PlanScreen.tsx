@@ -3,7 +3,9 @@ import { Canvas, useThree } from '@react-three/fiber';
 import { Grid, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import { AssemblePanel, AssembleView } from './Assemble';
+import { PictureInset } from './Pictures';
 import { usePlans } from './planStore';
+import { isPicture } from './photos';
 import { useStore } from './store';
 import { useColoredGeometry } from './coloredGeometry';
 import { PRINTERS, type PrinterProfile, plateOrigin } from '../core/printers';
@@ -34,7 +36,14 @@ export function PlanScreen() {
     window.addEventListener('dragover', over);
     window.addEventListener('dragleave', leave);
     window.addEventListener('drop', drop);
+    // A copied picture, say a screenshot, can be pasted straight in.
+    const paste = (e: ClipboardEvent) => {
+      const files = [...(e.clipboardData?.files ?? [])].filter(isPicture);
+      if (files.length) { e.preventDefault(); void open(files); }
+    };
+    window.addEventListener('paste', paste);
     return () => {
+      window.removeEventListener('paste', paste);
       window.removeEventListener('dragover', over);
       window.removeEventListener('dragleave', leave);
       window.removeEventListener('drop', drop);
@@ -52,7 +61,7 @@ export function PlanScreen() {
       </header>
       <main className="main">
         <section className="view">
-          {!summary ? <Welcome quiet={!!busy} /> : stage === 'puzzle' ? <AssembleView /> : <PlanView />}
+          {!summary ? <Welcome quiet={!!busy} /> : stage === 'puzzle' ? <><AssembleView /><PictureInset /></> : <PlanView />}
           {busy && <div className="busy" role="status"><span className="spinner" />{busy}…</div>}
           {error && <button className="toast err" onClick={dismiss}>{error}<small>Click to close</small></button>}
           {dragging && <div className="dropzone">Drop to open</div>}
@@ -78,19 +87,25 @@ function OpenButton({ className, label }: { className: string; label: string }) 
   return (
     <>
       <button className={className} onClick={() => input.current?.click()}>{label}</button>
-      <input ref={input} type="file" multiple hidden accept=".stl,.obj,.ply,.3mf" onChange={(e) => { const f = [...(e.target.files ?? [])]; e.target.value = ''; if (f.length) void open(f); }} />
+      <input ref={input} type="file" multiple hidden accept=".stl,.obj,.ply,.3mf,image/*" onChange={(e) => { const f = [...(e.target.files ?? [])]; e.target.value = ''; if (f.length) void open(f); }} />
     </>
   );
 }
 
 function Welcome({ quiet }: { quiet: boolean }) {
-  const sample = usePlans((s) => s.sample);
+  const sample = usePlans((s) => s.sample), photos = usePlans((s) => s.photos);
   return (
     <div className="welcome">
       <h1>Got a model in pieces? Print it whole.</h1>
       <p>Drop in a mask or figure that was split for printing. The pieces are matched up like a puzzle, joined into one solid model with its colors, and set up for your printer.</p>
       {!quiet && <div className="welcome-actions"><OpenButton className="primary big" label="Choose files" /><button className="ghost big" onClick={() => void sample()}>Try a sample</button></div>}
-      <small>3MF, STL, OBJ or PLY. If the pieces are separate files, drop them all together.</small>
+      {photos.length > 0 && !quiet && (
+        <div className="waiting-picture">
+          <img src={photos[0].url} alt={photos[0].name} />
+          <span>Got the picture. Now add the model it shows, and the pieces are checked against it.</span>
+        </div>
+      )}
+      <small>3MF, STL, OBJ or PLY. If the pieces are separate files, drop them all together. Have a photo of the finished model? Drop it in too.</small>
     </div>
   );
 }

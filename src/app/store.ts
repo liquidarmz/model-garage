@@ -64,6 +64,8 @@ export interface RejoinView {
   name: string;
   pieces: (PieceInfo & { mesh: TriMesh })[];
   joints: JointInfo[];
+  /** A picture moved pieces, and they can still be put back. */
+  guided?: boolean;
   /** Widest curved gap to close, mm. */
   reach: number;
   spread: number;

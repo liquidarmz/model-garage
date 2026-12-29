@@ -12,6 +12,8 @@ interface SceneProps {
   onPick(piece: number, at: [number, number, number]): void;
   /** Give unpainted pieces a tint so they are easy to tell apart, until one is given a filament. */
   tint: boolean;
+  /** Look from here, in the space the pieces are placed in. Every new object turns the view again. */
+  aim?: { toward: [number, number, number] } | null;
 }
 
 function Piece({ view, palette, onPick: pick, tint, index, offset }: SceneProps & { index: number; offset: THREE.Vector3 }) {
@@ -39,7 +41,7 @@ function Piece({ view, palette, onPick: pick, tint, index, offset }: SceneProps 
 }
 
 /** The pieces in the positions worked out so far, pulled apart by the spread slider. */
-export function RejoinScene({ view, palette, onPick, tint }: SceneProps) {
+export function RejoinScene({ view, palette, onPick, tint, aim }: SceneProps) {
   const { camera, controls } = useThree() as unknown as { camera: THREE.PerspectiveCamera; controls: { target: THREE.Vector3; update(): void } | null };
   const boxes = useMemo(() => view.pieces.map((p) => {
     const box = new THREE.Box3();
@@ -80,6 +82,13 @@ export function RejoinScene({ view, palette, onPick, tint }: SceneProps) {
     if (controls) { controls.target.copy(target); controls.update(); }
     // Reframe only when the arrangement's size changes, not on every slider move.
   }, [size, count, camera, controls]);
+  useEffect(() => {
+    if (!aim) return;
+    const [x, y, z] = aim.toward, target = new THREE.Vector3(0, size * 0.5, 0);
+    // The plate lies flat in the scene, so up is Y here and Z for the pieces.
+    camera.position.set(x, z, -y).multiplyScalar(size * 2.1).add(target);
+    if (controls) { controls.target.copy(target); controls.update(); }
+  }, [aim, size, camera, controls]);
   return (
     <>
       {view.pieces.map((_, i) => <Piece key={i} view={view} palette={palette} onPick={onPick} tint={tint} index={i} offset={offsets[i]} />)}

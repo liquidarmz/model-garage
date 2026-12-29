@@ -1,8 +1,10 @@
 import { create } from 'zustand';
 import { createEngine } from './engineClient';
 import { saveFile } from './saveFile';
+import { type Photo, MOST, isPicture, readPhoto } from './photos';
 import type { RejoinView } from './store';
 import { PRINTERS, type PrinterProfile } from '../core/printers';
+import type { Crop } from '../core/picture';
 import type { Vec3 } from '../core/mesh';
 import type { MergeReport, RejoinEdit, RejoinState } from '../core/rejoin';
 import { type Goal, type ModelSummary, type PieceView, type PrintPlan, rank } from '../core/planner';
@@ -39,6 +41,22 @@ interface PlanState {
   sample(): Promise<void>;
   /** Put the pieces together even though they do not look like one model. */
   forcePuzzle(): Promise<void>;
+  /** Pictures of the finished model to check against, and ones that came inside the file. */
+  photos: Photo[];
+  packed: Photo[];
+  /** The picture on show. */
+  shownPhoto: number | null;
+  addPhotos(files: Blob[]): Promise<void>;
+  /** Check against a picture that came with the file. */
+  takePacked(id: number): Promise<void>;
+  removePhoto(id: number): Promise<void>;
+  /** Say where in a picture the model is. */
+  cropPhoto(id: number, crop: Crop | undefined): Promise<void>;
+  showPhoto(id: number): void;
+  /** Where the shown picture was taken from; a new object turns the 3D view there. */
+  aim: { toward: Vec3 } | null;
+  aimLikePhoto(): void;
+  undoLook(): Promise<void>;
   setPuzzle(patch: Partial<RejoinView>): void;
   edit(e: RejoinEdit): Promise<void>;
   pickFace(piece: number, at: Vec3): void;
@@ -137,10 +155,40 @@ export const usePlans = create<PlanState>((set, get) => {
     requestAnimationFrame(step);
   };
 
-  const begin = async (files: File[], read: () => Promise<ModelSummary>) => {
+  /** Compare the assembly with the pictures and take over what they show. */
+  const look = async (fresh: () => boolean) => {
+    const { photos, puzzle } = get();
+    if (!photos.length || !puzzle) return;
+    set({ busy: photos.length > 1 ? 'Comparing with your pictures' : 'Comparing with your picture' });
+    const { state, reports } = await engine.puzzleLook(photos.map((p) => ({ image: p.image, crop: p.crop })));
+    if (!fresh()) return;
+    change(state);
+    const list = get().photos.map((p) => { const k = photos.findIndex((q) => q.id === p.id); return k < 0 ? p : { ...p, report: reports[k] }; });
+    // Show the one that agrees best, so the 3D view can take the same angle.
+    const best = reports.reduce((m, r, i) => (r.score > reports[m].score ? i : m), 0);
+    const shownPhoto = photos.some((p) => p.id === get().shownPhoto) && reports.length > 1 && reports[photos.findIndex((p) => p.id === get().shownPhoto)].clear ? get().shownPhoto : photos[best].id;
+    set({ photos: list, shownPhoto });
+    if (reports[photos.findIndex((p) => p.id === shownPhoto)].clear) get().aimLikePhoto();
+  };
+
+  const keepPhotos = async (files: Blob[]) => {
+    const read = await Promise.all(files.map((f) => readPhoto(f, (f as File).name || 'Pasted picture')));
+    const photos = [...get().photos, ...read].slice(-MOST);
+    forget(get().photos.filter((p) => !photos.includes(p)));
+    set({ photos, shownPhoto: read[0].id });
+  };
+
+  const forget = (list: Photo[]) => { for (const p of list) URL.revokeObjectURL(p.url); };
+
+  const begin = async (files: File[], pictures: Blob[] | null, read: () => Promise<ModelSummary>) => {
     run++;
-    set({ files, summary: null, puzzle: null, report: null, apart: false, whole: {}, plans: {}, picked: null, view: null, saved: null, screen: 'plan' });
+    // Pictures dropped before the model wait for it; ones of the last model go with it.
+    const waiting = !get().summary || pictures?.length ? get().photos : [];
+    if (get().summary) { forget(get().photos); forget(get().packed); }
+    set({ photos: get().summary ? [] : waiting, packed: [], shownPhoto: get().summary ? null : get().shownPhoto });
+    set({ files, summary: null, puzzle: null, report: null, apart: false, whole: {}, plans: {}, picked: null, view: null, saved: null, screen: 'plan', aim: null });
     await work('Reading the model', async (fresh) => {
+      if (pictures?.length) await keepPhotos(pictures);
       const summary = await read();
       if (!fresh()) return;
       set({ palette: summary.palette });
@@ -148,7 +196,14 @@ export const usePlans = create<PlanState>((set, get) => {
         set({ busy: 'Looking at how the pieces fit' });
         const { state, summary: next } = await engine.puzzleSolve();
         if (!fresh()) return;
-        if (state) { showPuzzle(state, next); return; }
+        if (state) {
+          showPuzzle(state, next);
+          const packed = await Promise.all((await engine.planPictures()).map((p) => readPhoto(new Blob([p.bytes as BlobPart], { type: p.type }), p.name).catch(() => null)));
+          if (!fresh()) return;
+          set({ packed: packed.filter((p) => !!p) });
+          await look(fresh);
+          return;
+        }
         set({ summary: next, stage: 'print' });
       } else set({ summary, stage: 'print' });
       await fit(fresh);
@@ -157,19 +212,59 @@ export const usePlans = create<PlanState>((set, get) => {
 
   const change = (state: RejoinState) => {
     const p = get().puzzle;
-    if (p) set({ puzzle: { ...p, joints: state.joints, pieces: p.pieces.map((x, i) => ({ ...x, ...state.pieces[i] })) } });
+    if (p) set({ puzzle: { ...p, guided: state.guided, joints: state.joints, pieces: p.pieces.map((x, i) => ({ ...x, ...state.pieces[i] })) } });
   };
 
   return {
     screen: 'plan', summary: null, files: [], puzzle: null, palette: ['#D0D0D0'], stage: 'print', report: null, apart: false,
     goal: start.goal, printer: start.printer, whole: {}, beside: true, plans: {}, picked: null, view: null, busy: null, error: null, saved: null,
     setScreen: (screen) => set({ screen }),
-    open: (files) => begin(files, async () => engine.planOpen(await Promise.all(files.map(async (f) => ({ name: f.name, buffer: await f.arrayBuffer() }))))),
-    sample: () => begin([], () => engine.planSample()),
+    open: async (all) => {
+      const files = all.filter((f) => !isPicture(f)), pictures = all.filter(isPicture);
+      if (!files.length) { await get().addPhotos(pictures); return; }
+      await begin(files, pictures, async () => engine.planOpen(await Promise.all(files.map(async (f) => ({ name: f.name, buffer: await f.arrayBuffer() })))));
+    },
+    sample: () => begin([], null, () => engine.planSample()),
     forcePuzzle: () => work('Looking at how the pieces fit', async (fresh) => {
       const { state, summary } = await engine.puzzleSolve(true);
       if (!fresh()) return;
-      if (state) showPuzzle(state, summary); else set({ error: summary.rejoin.note });
+      if (state) { showPuzzle(state, summary); await look(fresh); } else set({ error: summary.rejoin.note });
+    }),
+    photos: [], packed: [], shownPhoto: null,
+    addPhotos: async (files) => {
+      if (!files.length) return;
+      if (!get().summary) {
+        await work('Reading the picture', async () => { await keepPhotos(files); });
+        return;
+      }
+      await work('Comparing with your picture', async (fresh) => { await keepPhotos(files); if (fresh()) await look(fresh); });
+    },
+    takePacked: async (id) => {
+      const p = get().packed.find((x) => x.id === id);
+      if (!p) return;
+      set({ packed: get().packed.filter((x) => x !== p), photos: [...get().photos, p].slice(-MOST), shownPhoto: id });
+      await work('Comparing with the picture', look);
+    },
+    removePhoto: async (id) => {
+      const photos = get().photos.filter((p) => p.id !== id);
+      forget(get().photos.filter((p) => p.id === id));
+      set({ photos, shownPhoto: photos[0]?.id ?? null });
+    },
+    cropPhoto: async (id, crop) => {
+      set({ photos: get().photos.map((p) => (p.id === id ? { ...p, crop } : p)), shownPhoto: id });
+      await work('Comparing with your picture', look);
+    },
+    showPhoto: (id) => { set({ shownPhoto: id }); get().aimLikePhoto(); },
+    aim: null,
+    aimLikePhoto: () => {
+      const r = get().photos.find((p) => p.id === get().shownPhoto)?.report;
+      if (r?.clear) set({ aim: { toward: r.camera.toward } });
+    },
+    undoLook: () => work('Putting the pieces back', async (fresh) => {
+      const state = await engine.puzzleUnlook();
+      if (!fresh()) return;
+      change(state);
+      set({ photos: get().photos.map((p) => ({ ...p, report: undefined })) });
     }),
     setPuzzle: (patch) => { const p = get().puzzle; if (p) set({ puzzle: { ...p, ...patch } }); },
     edit: (e) => work('Moving the pieces', async (fresh) => { const s = await engine.puzzleEdit(e); if (fresh()) change(s); }),
