@@ -165,7 +165,10 @@ function tagged(wasm: ManifoldToplevel, positions: Float32Array, idx: number[]):
   try {
     const s = solidFromMesh(wasm, { positions, indices: Uint32Array.from(idx), colors: new Uint8Array(idx.length / 3).fill(FILLER) });
     if (s.status() !== 'NoError' || s.isEmpty()) { s.delete(); return null; }
-    return s;
+    if (idx.length < 60_000) return s;
+    const thin = s.simplify(0.01);
+    s.delete();
+    return thin;
   } catch {
     return null;
   }

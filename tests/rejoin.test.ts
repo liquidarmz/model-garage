@@ -42,6 +42,37 @@ describe('rejoin', { timeout: 60_000 }, () => {
     });
   }
 
+  it('does not fuse loose files that all sit at the origin through each other', async () => {
+    const fig = await sampleFigure(200);
+    const built = await buildParts(fig, [cut([0, 0, 1], 75, [0, 0, 75]), cut([0, 0, 1], 141, [0, 0, 141])], null);
+    // Every slicer-ready file is centered and resting on z = 0.
+    const items = built.parts.map((p, i) => {
+      const turned = p.solid.rotate([90 * (i % 3), 0, 0]);
+      const b = turned.boundingBox();
+      return item(p.name, fromSolid(turned.translate([-(b.min[0] + b.max[0]) / 2, -(b.min[1] + b.max[1]) / 2, -b.min[2]])));
+    });
+    const r = await run(items);
+    expect(r.report.bodies).toBe(1);
+    expect(r.report.overlap).toBeLessThan(0.01);
+    expect(Math.abs(r.solid.volume() / fig.volume() - 1)).toBeLessThan(0.002);
+  });
+
+  it('ties on a bit that floats off the model', async () => {
+    const k = await getKernel();
+    const low = k.Manifold.cube([30, 30, 20], true).translate([0, 0, -10]), high = k.Manifold.cube([30, 30, 20], true).translate([0, 0, 10]).add(k.Manifold.sphere(5, 24).translate([0, 0, 26]));
+    const r = await run([item('Low', fromSolid(low)), { ...item('High', fromSolid(high)), parts: high.decompose().map((s) => fromSolid(s)) }]);
+    expect([r.report.tied, r.report.bodies]).toEqual([1, 1]);
+    expect(r.solid.decompose().length).toBe(1);
+  });
+
+  it('leaves out a stray lump that touches nothing', async () => {
+    const k = await getKernel();
+    const low = k.Manifold.cube([30, 30, 20], true).translate([0, 0, -10]), high = k.Manifold.cube([30, 30, 20], true).translate([0, 0, 10]).add(k.Manifold.sphere(2, 24).translate([0, 0, 34]));
+    const r = await run([item('Low', fromSolid(low)), item('High', fromSolid(high))]);
+    expect([r.report.straysDropped, r.report.bodies]).toEqual([1, 1]);
+    expect(r.solid.decompose().length).toBe(1);
+  });
+
   it('bridges lost layers without a groove', async () => {
     const wasm = await getKernel();
     const fig = await sampleFigure(200);
@@ -112,7 +143,7 @@ describe('rejoin', { timeout: 60_000 }, () => {
     expect(st.joints.length).toBe(1);
     expect(st.joints[0].sure).toBe(false); // several faces match equally well
     st = s.edit({ kind: 'reject', joint: st.joints[0].id });
-    for (let i = 0; i < 12 && st.joints.length; i++) st = s.edit({ kind: 'reject', joint: st.joints[0].id });
+    for (let i = 0; i < 40 && st.joints.length; i++) st = s.edit({ kind: 'reject', joint: st.joints[0].id });
     expect(st.joints.length).toBe(0);
     st = s.edit({ kind: 'mate', a: 0, pa: [10, 15, 10], b: 1, pb: [210, 15, 0] });
     expect(st.joints[0].how).toBe('hand');

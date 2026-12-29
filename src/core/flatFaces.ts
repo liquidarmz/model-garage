@@ -309,12 +309,12 @@ export function fitFaces(wasm: ManifoldToplevel, A: FlatFace, B: FlatFace, force
   const poses: { pose: Pose; score: number }[] = [];
   for (const a of angles) {
     let pose: Pose = { a, x: 0, y: 0, g: 0 };
-    for (let i = 0; i < 6; i++) pose = nudge(A, B, pose, false);
+    for (let i = 0; i < 6; i++) pose = nudge(A, B, pose, false, i < 4 ? 4 : 1);
     const flush = rimFit(A, B, pose);
     if (!force && flush.rms > size * 0.12) continue;
     // Would the outlines meet better if some height were missing between them?
     let wide = pose;
-    for (let i = 0; i < 6; i++) wide = nudge(A, B, wide, true);
+    for (let i = 0; i < 6; i++) wide = nudge(A, B, wide, true, i < 4 ? 4 : 1);
     const spaced = rimFit(A, B, wide);
     if (wide.g > 0.15 && wide.g < 5 && spaced.rms < flush.rms * 0.5 && flush.rms > 0.03) pose = wide;
     else pose = { ...pose, g: 0 };
@@ -389,9 +389,10 @@ function turnGuesses(A: FlatFace, B: FlatFace): number[] {
 }
 
 /** For each rim sample of B: the closest rim sample of A. */
-function pairs(A: FlatFace, B: FlatFace, p: Pose) {
+function pairs(A: FlatFace, B: FlatFace, p: Pose, skip = 1) {
   const c = Math.cos(p.a), s = Math.sin(p.a);
-  return B.rim.map((b) => {
+  const rim = skip > 1 && B.rim.length > skip * 24 ? B.rim.filter((_, i) => i % skip === 0) : B.rim;
+  return rim.map((b) => {
     const [x, y] = place(b, p);
     // Outward direction of B's edge once flipped over.
     const ox = c * b.ox + s * b.oy, oy = s * b.ox - c * b.oy;
@@ -408,10 +409,10 @@ function pairs(A: FlatFace, B: FlatFace, p: Pose) {
 }
 
 /** One least-squares step moving B's outline onto A's (optionally with a gap the walls slope across). */
-function nudge(A: FlatFace, B: FlatFace, p: Pose, withGap: boolean): Pose {
+function nudge(A: FlatFace, B: FlatFace, p: Pose, withGap: boolean, skip = 1): Pose {
   const n = withGap ? 4 : 3;
   const M = Array.from({ length: n }, () => new Array(n + 1).fill(0));
-  const list = pairs(A, B, p);
+  const list = pairs(A, B, p, skip);
   const scale = Math.sqrt(A.area);
   for (const q of list) {
     const row = [q.a.ox, q.a.oy, (q.x * q.a.oy - q.y * q.a.ox) / scale, -q.drift];
@@ -426,7 +427,8 @@ function nudge(A: FlatFace, B: FlatFace, p: Pose, withGap: boolean): Pose {
   return { x: p.x + x[0], y: p.y + x[1], a: p.a + x[2] / scale, g: withGap ? x[3] : 0 };
 }
 
-function solve(M: number[][]): number[] {
+/** Solve a small linear system given as rows with the right side last. */
+export function solve(M: number[][]): number[] {
   const n = M.length;
   for (let i = 0; i < n; i++) {
     let piv = i;

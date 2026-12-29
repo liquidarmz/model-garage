@@ -20,6 +20,7 @@ export class TriTree {
   private nodes = 1;
   /** Reused walk stack; the tree is never deeper than this for real meshes. */
   private walk = new Uint32Array(4096);
+  private far = new Float64Array(4096);
 
   constructor(mesh: TriMesh) {
     this.mesh = mesh;
@@ -73,9 +74,9 @@ export class TriTree {
 
   private boxDist2(node: number, x: number, y: number, z: number): number {
     const b = this.box, o = node * 6;
-    const dx = Math.max(b[o] - x, 0, x - b[o + 3]);
-    const dy = Math.max(b[o + 1] - y, 0, y - b[o + 4]);
-    const dz = Math.max(b[o + 2] - z, 0, z - b[o + 5]);
+    const dx = x < b[o] ? b[o] - x : x > b[o + 3] ? x - b[o + 3] : 0;
+    const dy = y < b[o + 1] ? b[o + 1] - y : y > b[o + 4] ? y - b[o + 4] : 0;
+    const dz = z < b[o + 2] ? b[o + 2] - z : z > b[o + 5] ? z - b[o + 5] : 0;
     return dx * dx + dy * dy + dz * dz;
   }
 
@@ -84,20 +85,26 @@ export class TriTree {
     let best = maxDist * maxDist;
     let hit: Hit | null = null;
     const { walk, count, first, order } = this;
+    const { far } = this;
     let top = 1;
     walk[0] = 0;
+    far[0] = this.boxDist2(0, x, y, z);
     const q: Vec3 = [0, 0, 0];
     while (top) {
       const node = walk[--top];
-      if (this.boxDist2(node, x, y, z) > best) continue;
+      if (far[top] > best) continue;
       const c = count[node], f = first[node];
       if (c) {
         for (let i = f; i < f + c; i++) {
           const d = closestOnTriangle(this.mesh, order[i], x, y, z, q);
           if (d <= best) { best = d; hit = { dist: Math.sqrt(d), point: [q[0], q[1], q[2]], tri: order[i] }; }
         }
-      } else if (this.boxDist2(f, x, y, z) < this.boxDist2(f + 1, x, y, z)) { walk[top++] = f + 1; walk[top++] = f; }
-      else { walk[top++] = f; walk[top++] = f + 1; }
+      } else {
+        const one = this.boxDist2(f, x, y, z), two = this.boxDist2(f + 1, x, y, z), swap = one < two;
+        const later = swap ? two : one, sooner = swap ? one : two;
+        if (later <= best) { far[top] = later; walk[top++] = swap ? f + 1 : f; }
+        if (sooner <= best) { far[top] = sooner; walk[top++] = swap ? f : f + 1; }
+      }
     }
     return hit;
   }
@@ -129,9 +136,9 @@ export class TriTree {
 
   /** Inside test by majority vote over three axes, so a few holes don't flip the answer. */
   inside(pt: Vec3): boolean {
-    let votes = 0;
-    for (let k = 0; k < 3; k++) votes += this.crossings(pt, k).filter((h) => h > pt[k]).length & 1;
-    return votes >= 2;
+    const odd = (k: number) => { let n = 0; for (const h of this.crossings(pt, k)) if (h > pt[k]) n++; return n & 1; };
+    const x = odd(0), y = odd(1);
+    return (x === y ? x : odd(2)) === 1;
   }
 }
 

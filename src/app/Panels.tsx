@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore, STEPS } from './store';
+import { usePlans } from './planStore';
 import { getSampler } from './colorPlan';
 import { RejoinReport } from './Rejoin';
 import { PRINTERS } from '../core/printers';
@@ -24,6 +25,7 @@ export function TopBar() {
       <div className="brand">
         <span className="logo">MG</span>
         <span>Model Garage</span>
+        <button className="small" onClick={() => usePlans.getState().setScreen('plan')}>Back to plans</button>
       </div>
       <nav className="rail" aria-label="Steps">
         {STEPS.map((s, i) => (
